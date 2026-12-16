@@ -1,0 +1,21 @@
+name = "persol-api"
+main = "src/index.ts"
+compatibility_date = "2024-12-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "persol-db"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+[vars]
+# PBKDF2 の反復回数（Workers の上限 100000 を超えると失敗します）
+PBKDF2_ITERATIONS = "100000"
+# 署名のタイムスタンプ許容差（秒）
+SIGNATURE_WINDOW_SECONDS = "60"
+# セッション有効期限（秒）: ユーザー30日 / 管理者12時間
+USER_SESSION_TTL = "2592000"
+ADMIN_SESSION_TTL = "43200"
+
+# 秘密情報は wrangler secret put で設定する
+#   API_SECRET      : Apps Script と共有する秘密鍵（HMAC用）
+#   QR_SIGNING_KEY  : QRトークン署名用の鍵

@@ -1,0 +1,3 @@
+# ローカル開発用（wrangler dev が読み込む）。コピーして .dev.vars を作成
+API_SECRET=dev-api-secret-change-me
+QR_SIGNING_KEY=dev-qr-signing-key-change-me
