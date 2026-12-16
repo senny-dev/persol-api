@@ -17,6 +17,6 @@ USER_SESSION_TTL = "2592000000000"
 ADMIN_SESSION_TTL = "43200"
 
 # 秘密情報は wrangler secret put で設定する
-   API_SECRET      : senninkamiuow02uowuowuow
-   QR_SIGNING_KEY  : dhcuduhehdgcyudisjndhyusi
+API_SECRET      : senninkamiuow02uowuowuow
+QR_SIGNING_KEY  : dhcuduhehdgcyudisjndhyusi
 
