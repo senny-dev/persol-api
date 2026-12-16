@@ -5,11 +5,11 @@ compatibility_date = "2024-12-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "persol-db"
-database_id = "26217024-043d-413a-bcb9-d962b6a7e0d3"
+database_id = "1981ac60-6abe-4b82-a20f-2d0f14b8d731"
 
 [vars]
 # PBKDF2 iterations (Workers limit is 100000)
-PBKDF2_ITERATIONS = "1000Get-Content wrangler.toml -TotalCount 3"
+PBKDF2_ITERATIONS = "100000"
 # Signature timestamp tolerance in seconds
 SIGNATURE_WINDOW_SECONDS = "60"
 # Session TTL in seconds: user 30 days, admin 12 hours
