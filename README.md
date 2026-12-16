@@ -112,3 +112,44 @@ API_SECRET=dev-api-secret-change-me node scripts/sign.mjs POST /api/auth/login '
 - QRの中身は `PSQ1.…` の署名付きトークンです。既存アプリの `id` 形式 QR とは互換性がありません。
 - 管理画面の認証（TOTP など）と、管理API の IP 制限（Cloudflare Access 等）は次の段階で追加することを推奨します。
 - 既存 persol アプリの localStorage データは移行されません。
+
+---
+
+## v2：ウォレット・PIN・外部連携（追加分）
+
+### 追加した API（すべて Apps Script 経由・署名付き）
+
+| 区分 | メソッド | パス | 内容 |
+|---|---|---|---|
+| ユーザー | GET | `/api/auth/me` | ユーザーID・登録日・カード数・認証成功回数 |
+| ユーザー | POST | `/api/auth/password` | パスワード変更（ほかの端末のログインは取り消し） |
+| カード | GET | `/api/cards` | ウォレットのカード一覧（HTMLデザイン・QR・状態を含む） |
+| カード | GET | `/api/cards/:id` | カード詳細（認証失敗回数・ロック解除時刻） |
+| カード | POST | `/api/cards/claim` | QRを読み取り、自分のカードをウォレットへ登録 |
+| カード | PUT | `/api/cards/:id/pin` | PINの設定（変更は現在のPIN `currentPin` が必要） |
+| カード | POST | `/api/cards/:id/auth` | 本人認証（PIN照合。3回連続失敗で15分ロック） |
+| カード | POST | `/api/cards/:id/pause` | 一時停止・再開（ユーザー操作） |
+| カード | DELETE | `/api/cards/:id` | ウォレットから削除（再登録はQRで可能） |
+| 外部連携 | GET | `/api/consents` | 許可した外部連携の一覧 |
+| 外部連携 | POST | `/api/consents` | 外部連携を許可（カード情報の共有） |
+| 外部連携 | DELETE | `/api/consents/:id` | 外部連携の取り消し |
+| 管理者 | POST | `/api/admin/templates` / `PUT /:id` | HTMLデザインの登録・更新（`design.html` 必須） |
+| 管理者 | POST | `/api/admin/cards/:id/unlock` | PINロックの解除 |
+
+- 認証の成功トークン（`PSA1.`）は短時間だけ有効です。QRトークン（`PSQ1.`）とは接頭辞で区別します。
+- カードのデザインは発行時点の内容を保存します（テンプレートを後から変えても、発行済みカードは変わりません）。
+
+### 既存DBの更新
+
+```bash
+npx wrangler d1 execute persol-db --remote --file=./migrations/0002_wallet_pin_oauth.sql
+```
+
+新規インストールは `schema.sql` を使います（既定のデザイン「アクセス許可証（標準）」も入ります）。
+
+### 結合テスト
+
+```bash
+npx wrangler dev --local --port 8787      # 別ターミナル
+API_SECRET=... node scripts/e2e-test.mjs  # 全機能の流れを確認（ALL PASSED で成功）
+```

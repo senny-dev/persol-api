@@ -101,11 +101,57 @@ async function logout(ctx: Ctx) {
 }
 
 async function me(ctx: Ctx) {
-  const row = await ctx.env.DB.prepare('SELECT user_id, created_at FROM users WHERE id = ?')
+  const db = ctx.env.DB;
+  const row = await db
+    .prepare('SELECT user_id, created_at FROM users WHERE id = ?')
     .bind(ctx.subject!.id)
     .first<{ user_id: string; created_at: number }>();
   if (!row) throw new HttpError(401, 'unauthorized');
-  return json({ user: { userId: row.user_id, createdAt: row.created_at } });
+
+  const cards = await db
+    .prepare('SELECT COUNT(*) AS n FROM cards WHERE user_id = ? AND user_hidden = 0')
+    .bind(ctx.subject!.id)
+    .first<{ n: number }>();
+  const success = await db
+    .prepare("SELECT COUNT(*) AS n FROM auth_logs WHERE user_id = ? AND result = 'success'")
+    .bind(ctx.subject!.id)
+    .first<{ n: number }>();
+
+  return json({
+    user: {
+      userId: row.user_id,
+      createdAt: row.created_at,
+      cardCount: cards?.n ?? 0,
+      authSuccessCount: success?.n ?? 0,
+    },
+  });
+}
+
+/** パスワード変更。ほかの端末のログインは取り消す */
+async function changePassword(ctx: Ctx) {
+  const b = asObject(ctx.body);
+  const currentPassword = str(b.currentPassword, 'current_password', 1, 128);
+  const newPassword = str(b.newPassword, 'new_password', 8, 128);
+  const { env } = ctx;
+  const row = await env.DB.prepare('SELECT password_hash FROM users WHERE id = ?')
+    .bind(ctx.subject!.id)
+    .first<{ password_hash: string }>();
+  if (!row) throw new HttpError(401, 'unauthorized');
+  if (!(await verifyPassword(currentPassword, row.password_hash))) {
+    throw new HttpError(403, 'invalid_current_password');
+  }
+
+  const hash = await hashPassword(newPassword, pbkdf2Iterations(env));
+  await env.DB.prepare('UPDATE users SET password_hash = ? WHERE id = ?').bind(hash, ctx.subject!.id).run();
+
+  const m = /^Bearer\s+(\S+)$/.exec(ctx.req.headers.get('Authorization') ?? '');
+  const keep = m ? await sha256Hex(m[1]) : '';
+  await env.DB.prepare(
+    "DELETE FROM sessions WHERE subject_type = 'user' AND subject_id = ? AND token_hash != ?",
+  )
+    .bind(ctx.subject!.id, keep)
+    .run();
+  return json({ ok: true });
 }
 
 export const authRoutes: Route[] = [
@@ -113,4 +159,5 @@ export const authRoutes: Route[] = [
   route('POST', '/api/auth/login', 'none', login),
   route('POST', '/api/auth/logout', 'user', logout),
   route('GET', '/api/auth/me', 'user', me),
+  route('POST', '/api/auth/password', 'user', changePassword),
 ];

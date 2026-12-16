@@ -99,20 +99,21 @@ export function normalizeAuthKey(input: string): string {
   return input.toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
 
-/** QRトークン: PSQ1.<payloadB64Url>.<hmacHex> */
-export async function signQrToken(payload: Record<string, unknown>, key: string): Promise<string> {
+/** 接頭辞付きの署名トークン: <prefix>.<payloadB64Url>.<hmacHex> */
+async function signPrefixed(prefix: string, payload: Record<string, unknown>, key: string): Promise<string> {
   const body = toBase64Url(enc.encode(JSON.stringify(payload)));
-  const sig = await hmacSha256Hex(key, `PSQ1.${body}`);
-  return `PSQ1.${body}.${sig}`;
+  const sig = await hmacSha256Hex(key, `${prefix}.${body}`);
+  return `${prefix}.${body}.${sig}`;
 }
 
-export async function verifyQrToken(
+async function verifyPrefixed(
+  prefix: string,
   token: string,
   key: string,
 ): Promise<Record<string, unknown> | null> {
-  const [prefix, body, sig] = token.split('.');
-  if (prefix !== 'PSQ1' || !body || !sig) return null;
-  const expected = await hmacSha256Hex(key, `PSQ1.${body}`);
+  const [p, body, sig] = token.split('.');
+  if (p !== prefix || !body || !sig) return null;
+  const expected = await hmacSha256Hex(key, `${prefix}.${body}`);
   if (!timingSafeEqual(expected, sig)) return null;
   try {
     return JSON.parse(dec.decode(fromBase64Url(body))) as Record<string, unknown>;
@@ -120,3 +121,11 @@ export async function verifyQrToken(
     return null;
   }
 }
+
+/** カードのQRトークン: PSQ1.<payload>.<sig>（ユーザー登録・管理者検証で使う） */
+export const signQrToken = (payload: Record<string, unknown>, key: string) => signPrefixed('PSQ1', payload, key);
+export const verifyQrToken = (token: string, key: string) => verifyPrefixed('PSQ1', token, key);
+
+/** 本人認証の成功トークン: PSA1.<payload>.<sig>（短時間だけ有効） */
+export const signAuthToken = (payload: Record<string, unknown>, key: string) => signPrefixed('PSA1', payload, key);
+export const verifyAuthToken = (token: string, key: string) => verifyPrefixed('PSA1', token, key);

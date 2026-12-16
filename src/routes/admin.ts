@@ -7,10 +7,24 @@ import { asObject, optEpoch, optStr, str } from '../lib/validate';
 import type { Ctx, Route } from '../types';
 
 const CARD_STATUSES = ['active', 'suspended', 'revoked'];
-const MAX_DESIGN_CHARS = 20000;
+const MAX_DESIGN_CHARS = 200000;
+const MAX_HTML_CHARS = 100000;
+const TEXT_FIELDS = ['title', 'company', 'overview', 'rules', 'contact', 'issuerInfo'];
 
+/** テンプレートの検証：html（必須）と、テキスト項目（任意）だけを受け付ける */
 function serializeDesign(raw: unknown): string {
-  const text = JSON.stringify(asObject(raw));
+  const d = asObject(raw);
+  if (typeof d.html !== 'string' || d.html.trim() === '' || d.html.length > MAX_HTML_CHARS) {
+    throw new HttpError(400, 'invalid_html');
+  }
+  const clean: Record<string, string> = { html: d.html };
+  for (const key of TEXT_FIELDS) {
+    const v = d[key];
+    if (v === undefined || v === null) continue;
+    if (typeof v !== 'string' || v.length > 2000) throw new HttpError(400, `invalid_${key}`);
+    clean[key] = v;
+  }
+  const text = JSON.stringify(clean);
   if (text.length > MAX_DESIGN_CHARS) throw new HttpError(400, 'design_too_large');
   return text;
 }
@@ -177,11 +191,24 @@ async function issueCard(ctx: Ctx) {
 async function listCards(ctx: Ctx) {
   const { results } = await ctx.env.DB.prepare(
     `SELECT c.id, u.user_id AS userId, c.template_id AS templateId, c.status,
-            c.issued_at AS issuedAt, c.expires_at AS expiresAt
+            c.issued_at AS issuedAt, c.expires_at AS expiresAt,
+            c.failed_attempts AS failedAttempts, c.locked_until AS lockedUntil,
+            c.user_paused AS userPaused
      FROM cards c JOIN users u ON u.id = c.user_id
      ORDER BY c.issued_at DESC LIMIT 200`,
   ).all();
   return json({ cards: results });
+}
+
+/** 認証の連続失敗によるロックを解除する（管理者） */
+async function unlockCard(ctx: Ctx) {
+  const r = await ctx.env.DB.prepare(
+    'UPDATE cards SET failed_attempts = 0, locked_until = NULL WHERE id = ?',
+  )
+    .bind(ctx.params.id)
+    .run();
+  if (r.meta.changes === 0) throw new HttpError(404, 'not_found');
+  return json({ ok: true });
 }
 
 async function setCardStatus(ctx: Ctx) {
@@ -203,18 +230,25 @@ async function verifyCard(ctx: Ctx) {
   if (!payload || typeof payload.cid !== 'string') return json({ valid: false });
 
   const row = await ctx.env.DB.prepare(
-    `SELECT c.status, c.expires_at, c.design_snapshot, u.user_id
+    `SELECT c.status, c.expires_at, c.design_snapshot, c.user_paused, u.user_id
      FROM cards c JOIN users u ON u.id = c.user_id WHERE c.id = ?`,
   )
     .bind(payload.cid)
-    .first<{ status: string; expires_at: number | null; design_snapshot: string; user_id: string }>();
+    .first<{
+      status: string;
+      expires_at: number | null;
+      design_snapshot: string;
+      user_paused: number;
+      user_id: string;
+    }>();
   if (!row) return json({ valid: false });
 
   const expired = row.expires_at !== null && row.expires_at <= nowSec();
   return json({
-    valid: row.status === 'active' && !expired,
+    valid: row.status === 'active' && !expired && row.user_paused === 0,
     status: row.status,
     expired,
+    paused: row.user_paused === 1,
     userId: row.user_id,
     design: JSON.parse(row.design_snapshot),
   });
@@ -238,5 +272,6 @@ export const adminRoutes: Route[] = [
   route('POST', '/api/admin/cards', 'admin', issueCard),
   route('POST', '/api/admin/cards/verify', 'admin', verifyCard),
   route('POST', '/api/admin/cards/:id/status', 'admin', setCardStatus),
+  route('POST', '/api/admin/cards/:id/unlock', 'admin', unlockCard),
 ];
 

@@ -5,9 +5,10 @@ import { matchRoute } from './lib/router';
 import { adminRoutes } from './routes/admin';
 import { authRoutes } from './routes/auth';
 import { cardRoutes } from './routes/cards';
+import { consentRoutes } from './routes/consents';
 import type { Env, Route } from './types';
 
-const routes: Route[] = [...authRoutes, ...cardRoutes, ...adminRoutes];
+const routes: Route[] = [...authRoutes, ...cardRoutes, ...consentRoutes, ...adminRoutes];
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
