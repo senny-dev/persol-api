@@ -8,15 +8,14 @@ database_name = "persol-db"
 database_id = "26217024-043d-413a-bcb9-d962b6a7e0d3"
 
 [vars]
-# PBKDF2 の反復回数（Workers の上限 100000 を超えると失敗します）
-PBKDF2_ITERATIONS = "1000"
-# 署名のタイムスタンプ許容差（秒）
+# PBKDF2 iterations (Workers limit is 100000)
+PBKDF2_ITERATIONS = "1000Get-Content wrangler.toml -TotalCount 3"
+# Signature timestamp tolerance in seconds
 SIGNATURE_WINDOW_SECONDS = "60"
-# セッション有効期限（秒）: ユーザー30日 / 管理者12時間
-USER_SESSION_TTL = "2592000000000"
+# Session TTL in seconds: user 30 days, admin 12 hours
+USER_SESSION_TTL = "2592000"
 ADMIN_SESSION_TTL = "43200"
 
-# 秘密情報は wrangler secret put で設定する
-API_SECRET      : senninkamiuow02uowuowuow
-QR_SIGNING_KEY  : dhcuduhehdgcyudisjndhyusi
-
+# Secrets are NOT stored in this file.
+# Set them with: npx wrangler secret put API_SECRET
+#                npx wrangler secret put QR_SIGNING_KEY
