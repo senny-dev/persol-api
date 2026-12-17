@@ -180,16 +180,19 @@ const code = ru.searchParams.get('code');
 ok(!!code && ru.searchParams.get('state') === 'st1', '「許可する」で認可コードが戻り先に付く（stateつき）');
 const tok = await call('POST', '/oauth/token', { grant_type: 'authorization_code', code, client_id: clientId, redirect_uri: redirect, code_verifier: verifier });
 ok(tok.status === 200 && tok.body.access_token && tok.body.token_type === 'Bearer', 'PKCEつきでアクセストークンに交換できる');
-const replay = await call('POST', '/oauth/token', { grant_type: 'authorization_code', code, client_id: clientId, redirect_uri: redirect, code_verifier: verifier });
-ok(replay.body.error === 'invalid_grant', '認可コードは一度しか使えない');
 const approved2 = await call('POST', '/api/oauth/authorize', { clientId, redirectUri: redirect, scope: 'card:read', state: 'st3', codeChallenge: challenge, codeChallengeMethod: 'S256', cardId, approve: true }, user);
 const code2 = new URL(approved2.body.redirect).searchParams.get('code');
 const badVerifier = await call('POST', '/oauth/token', { grant_type: 'authorization_code', code: code2, client_id: clientId, redirect_uri: redirect, code_verifier: 'wrong-verifier-wrong-verifier-wrong-verifier' });
 ok(badVerifier.body.error === 'invalid_grant', 'PKCEの検証が違うと交換できない');
 const info = await call('GET', '/oauth/userinfo', undefined, tok.body.access_token);
+const firstSub = info.body.sub;
 ok(info.status === 200 && info.body.card.id === cardId && !!info.body.sub, 'アクセストークンでカード情報（userinfo）を取得できる');
 const noTok = await call('GET', '/oauth/userinfo');
 ok(noTok.status === 401, 'トークンなしのuserinfoは拒否される');
+const replay = await call('POST', '/oauth/token', { grant_type: 'authorization_code', code, client_id: clientId, redirect_uri: redirect, code_verifier: verifier });
+ok(replay.body.error === 'invalid_grant', '認可コードは一度しか使えない');
+const afterReplay = await call('GET', '/oauth/userinfo', undefined, tok.body.access_token);
+ok(afterReplay.status === 401, '使い回された認可コードで出したトークンは無効になる');
 const cons = await call('GET', '/api/consents', undefined, user);
 ok(cons.body.consents.some((c) => c.appName === 'テスト連携'), '外部連携の同意が一覧に出る');
 await call('DELETE', `/api/consents/${cons.body.consents[0].id}`, undefined, user);
@@ -318,6 +321,138 @@ ok(pvBack.body.verified === true, 'カードを有効に戻すと確認できる
 for (let i = 0; i < 9; i++) await call('POST', '/oauth/pass/verify', { code: wrongCode }, pBearer);
 const pvLimited = await call('POST', '/oauth/pass/verify', { code: pc.body.code }, pBearer);
 ok(pvLimited.status === 429 && pvLimited.body.error === 'rate_limited', '認証コードの誤りが続くと、一時的に確認を止める');
+
+// 10d. 本リリースの追加分：登録の検証・安定した sub・更新トークン・取り消し・Basic 認証
+const badUri = await call('POST', '/api/admin/oauth-clients', { name: '不正URL', redirectUris: ['example.com/cb'] }, admin);
+ok(badUri.status === 400 && badUri.body.error === 'invalid_redirect_uri', '戻り先が不正なURLでも 500 でなく 400 で拒否される');
+const badUri2 = await call('POST', '/api/admin/oauth-clients', { name: '不正URL2', redirectUris: ['https://x.example.com/cb#frag'] }, admin);
+ok(badUri2.status === 400, '戻り先にフラグメントがあれば拒否される');
+
+const v5 = randomBytes(32).toString('base64url');
+const c5 = createHash('sha256').update(v5).digest('base64url');
+const conf = await call('POST', '/api/admin/oauth-clients', { name: '機密テスト', redirectUris: ['https://conf.example.com/cb'], scopes: ['card:read', 'card:message'] }, admin);
+ok(conf.status === 201 && conf.body.clientSecret, '機密クライアント（秘密あり）を登録できる');
+const confId = conf.body.clientId;
+const confSecret = conf.body.clientSecret;
+const confRedirect = 'https://conf.example.com/cb';
+const confAuthz = await call('POST', '/api/oauth/authorize', { clientId: confId, redirectUri: confRedirect, scope: 'card:read', state: 'c1', codeChallenge: c5, codeChallengeMethod: 'S256', cardId, approve: true }, user);
+const confCode = new URL(confAuthz.body.redirect).searchParams.get('code');
+// Basic 認証（client_secret_basic）でトークン交換・PKCE も確認
+const basicRes = await fetch(BASE + '/oauth/token', {
+  method: 'POST',
+  headers: {
+    'Content-Type': 'application/x-www-form-urlencoded',
+    Authorization: 'Basic ' + Buffer.from(`${confId}:${confSecret}`).toString('base64'),
+  },
+  body: new URLSearchParams({ grant_type: 'authorization_code', code: confCode, redirect_uri: confRedirect, code_verifier: v5 }).toString(),
+});
+const basicBody = await basicRes.json();
+ok(basicRes.status === 200 && basicBody.refresh_token && basicBody.access_token, 'Basic 認証（秘密）でトークンを受け取れる（フォーム送信・更新トークンつき）');
+const wrongSecretRes = await fetch(BASE + '/oauth/token', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+  body: new URLSearchParams({ grant_type: 'authorization_code', code: 'nope', client_id: confId, client_secret: 'wrong', redirect_uri: confRedirect }).toString(),
+});
+ok(wrongSecretRes.status === 401 && (await wrongSecretRes.json()).error === 'invalid_client', '秘密が違うと invalid_client（401）');
+
+// 更新トークン：取り直すと新しい更新トークンになり、古いものは再使用できない（再使用で系統ごと無効）
+const refreshed = await call('POST', '/oauth/token', { grant_type: 'refresh_token', refresh_token: basicBody.refresh_token, client_id: confId, client_secret: confSecret });
+ok(refreshed.status === 200 && refreshed.body.access_token && refreshed.body.refresh_token !== basicBody.refresh_token, '更新トークンでアクセストークンを取り直せる（更新トークンも替わる）');
+const reuseRefresh = await call('POST', '/oauth/token', { grant_type: 'refresh_token', refresh_token: basicBody.refresh_token, client_id: confId, client_secret: confSecret });
+ok(reuseRefresh.status === 400 && reuseRefresh.body.error === 'invalid_grant', '使用済みの更新トークンは再使用できない');
+const afterRefreshReuse = await call('GET', '/oauth/userinfo', undefined, refreshed.body.access_token);
+ok(afterRefreshReuse.status === 401, '更新トークンの再使用が見つかると、系統のアクセストークンも無効になる');
+
+// 取り消し（RFC 7009）
+const r2 = await call('POST', '/oauth/token', { grant_type: 'authorization_code', code: confCode, client_id: confId, client_secret: confSecret, redirect_uri: confRedirect, code_verifier: v5 });
+ok(r2.status === 400, '認可コードは二度使えない（再使用の検出）');
+const confAuthz2 = await call('POST', '/api/oauth/authorize', { clientId: confId, redirectUri: confRedirect, scope: 'card:read', state: 'c2', codeChallenge: c5, codeChallengeMethod: 'S256', cardId, approve: true }, user);
+const confCode2 = new URL(confAuthz2.body.redirect).searchParams.get('code');
+const confTok2 = await call('POST', '/oauth/token', { grant_type: 'authorization_code', code: confCode2, client_id: confId, client_secret: confSecret, redirect_uri: confRedirect, code_verifier: v5 });
+ok(confTok2.status === 200, '同じ利用者・アプリで取り直せる');
+const sub2 = (await call('GET', '/oauth/userinfo', undefined, confTok2.body.access_token)).body.sub;
+const rev = await call('POST', '/oauth/revoke', { token: confTok2.body.access_token, client_id: confId, client_secret: confSecret });
+ok(rev.status === 200, 'トークンを取り消せる（RFC 7009）');
+const afterRev = await call('GET', '/oauth/userinfo', undefined, confTok2.body.access_token);
+ok(afterRev.status === 401, '取り消したトークンは使えない');
+const revOther = await call('POST', '/oauth/revoke', { token: 'unknown-token', client_id: confId, client_secret: confSecret });
+ok(revOther.status === 200, '知らないトークンの取り消しも 200（存在を知らせない）');
+
+// 利用者の sub は、アプリごとに同じ値が続く（トークンを取り直しても変わらない）
+const cfTok3 = await call('POST', '/api/oauth/authorize', { clientId: confId, redirectUri: confRedirect, scope: 'card:read', state: 'c3', codeChallenge: c5, codeChallengeMethod: 'S256', cardId, approve: true }, user);
+const confTok3 = await call('POST', '/oauth/token', { grant_type: 'authorization_code', code: new URL(cfTok3.body.redirect).searchParams.get('code'), client_id: confId, client_secret: confSecret, redirect_uri: confRedirect, code_verifier: v5 });
+const sub3 = (await call('GET', '/oauth/userinfo', undefined, confTok3.body.access_token)).body.sub;
+ok(!!sub2 && sub2 === sub3, '同じ利用者・同じアプリの sub は、取り直しても同じ値');
+ok(sub2 !== firstSub, '同じ利用者でも、アプリが違えば sub は別の値');
+
+// card:message は「カードを選ばない」同意（同意画面の情報にカード一覧を含まない）
+const mReq = await call('POST', '/api/oauth/request', { clientId: confId, redirectUri: confRedirect, scope: 'card:message' }, user);
+ok(mReq.status === 200 && mReq.body.needsCard === false && mReq.body.cards.length === 0, 'メッセージの同意画面はカードを選ばせない（受け取り専用）');
+const mCardReq = await call('POST', '/api/oauth/request', { clientId: confId, redirectUri: confRedirect, scope: 'card:read' }, user);
+ok(mCardReq.body.needsCard === true && mCardReq.body.cards.length >= 1, 'カードを読む同意ではカードを選ばせる');
+const mNoCard = await call('POST', '/api/oauth/authorize', { clientId: confId, redirectUri: confRedirect, scope: 'card:message', state: 'mm', codeChallenge: c5, codeChallengeMethod: 'S256', approve: true }, user);
+ok(mNoCard.status === 200 && mNoCard.body.redirect.includes('code='), 'メッセージの同意はカードIDなしで許可できる');
+const mNoCardTok = await call('POST', '/oauth/token', { grant_type: 'authorization_code', code: new URL(mNoCard.body.redirect).searchParams.get('code'), client_id: confId, client_secret: confSecret, redirect_uri: confRedirect, code_verifier: v5 });
+ok(mNoCardTok.status === 200 && mNoCardTok.body.scope === 'card:message' && mNoCardTok.body.refresh_token, '受け取り専用の同意のトークンを受け取れる');
+const mToAny = await call('POST', '/oauth/messages', { cardId, kind: 'text', title: '受け取り専用' }, mNoCardTok.body.access_token);
+ok(mToAny.status === 201, '「すべてのカード」の同意で、自分のウォレットのカードに送れる');
+const mNotMine = await call('POST', '/oauth/messages', { cardId: 'PASS-BBBBBBBBBB', kind: 'text', title: 'x' }, mNoCardTok.body.access_token);
+ok(mNotMine.status === 403 && mNotMine.body.error === 'card_mismatch', '「すべてのカード」の同意でも、他人のカードには送れない');
+
+// 同意の一覧：card:message は「すべてのカード」として出る
+const cons3 = await call('GET', '/api/consents', undefined, user);
+ok(cons3.body.consents.some((c) => c.scope === 'card:message' && c.cardId === null), '受け取りの同意は「すべてのカード」として一覧に出る');
+
+// カード ID だけで送る（利用者の同意なし・アプリの client_id と client_secret で認証）
+const byCardNoAuth = await fetch(BASE + '/oauth/messages/by-card', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ cardId, kind: 'text', title: '秘密なし' }) });
+ok(byCardNoAuth.status === 401, 'カード ID だけでは送れない（アプリの秘密が必要）');
+const byCardPublic = await call('POST', '/oauth/messages/by-card', { clientId: clientId, cardId, kind: 'text', title: '公開アプリ' });
+ok(byCardPublic.status === 401, '秘密のないアプリ（公開クライアント）は送れない');
+const byCard = await call('POST', '/oauth/messages/by-card', { clientId: confId, clientSecret: confSecret, cardId, kind: 'auth_code', title: 'カードIDで送信', body: 'このコードを入力してください', code: '112233', expiresIn: 300 });
+ok(byCard.status === 201 && byCard.body.id, 'カード ID と秘密で、利用者の同意なしに認証コードを送れる');
+const byCardBad = await call('POST', '/oauth/messages/by-card', { clientId: confId, clientSecret: confSecret, cardId: 'PASS-NOPE000000', kind: 'text', title: 'x' });
+ok(byCardBad.status === 404 && byCardBad.body.error === 'card_not_found', '存在しないカード ID には送れない');
+const byCardBasic = await fetch(BASE + '/oauth/messages/by-card', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json', Authorization: 'Basic ' + Buffer.from(`${confId}:${confSecret}`).toString('base64') },
+  body: JSON.stringify({ cardId, kind: 'text', title: 'Basic で送信' }),
+});
+ok(byCardBasic.status === 201, 'Basic 認証でもカード ID 指定で送れる');
+
+// 管理者からの送信（テキスト・HTML・認証コード）と、HTML の無害化
+const adminText = await call('POST', `/api/admin/cards/${cardId}/messages`, { title: 'お知らせ', body: '管理者からの本文' }, admin);
+ok(adminText.status === 201 && adminText.body.id, '管理者がカード宛てにテキストを送れる');
+const adminHtml = await call('POST', `/api/admin/cards/${cardId}/messages`, {
+  format: 'html',
+  title: 'HTML のお知らせ',
+  body: '<p onclick="x()">こんにちは <b>太字</b><script>alert(1)</script><a href="javascript:alert(1)">危険</a><a href="https://example.com/a">リンク</a><iframe src="https://evil.example"></iframe></p><style>body{display:none}</style>',
+  senderName: 'サポート',
+}, admin);
+ok(adminHtml.status === 201, '管理者がHTMLのメッセージを送れる');
+const adminCode = await call('POST', `/api/admin/cards/${cardId}/messages`, { kind: 'auth_code', title: '管理者の認証', code: '778899', expiresIn: 120 }, admin);
+ok(adminCode.status === 201 && adminCode.body.expiresAt, '管理者が認証コードのメッセージを送れる');
+const adminBad = await call('POST', `/api/admin/cards/${cardId}/messages`, { format: 'pdf', title: 'x' }, admin);
+ok(adminBad.status === 400 && adminBad.body.error === 'invalid_format', '未対応の形式は拒否される');
+const adminNoCard = await call('POST', '/api/admin/cards/PASS-NOPE000000/messages', { title: 'x' }, admin);
+ok(adminNoCard.status === 404, '存在しないカードには管理者も送れない');
+const adminAsUser = await call('POST', `/api/admin/cards/${cardId}/messages`, { title: 'x' }, user);
+ok(adminAsUser.status === 401, '利用者の画面からは管理者の送信はできない');
+
+const inbox3 = await call('GET', '/api/messages', undefined, user);
+const htmlMsg = inbox3.body.messages.find((m) => m.id === adminHtml.body.id);
+ok(htmlMsg && htmlMsg.format === 'html' && htmlMsg.senderType === 'admin' && htmlMsg.senderName === 'サポート', '受信箱で HTML の本文と送り手（管理者）が見える');
+ok(htmlMsg && !/<script|<style|<iframe|onclick|javascript:/i.test(htmlMsg.body), 'HTML から script・style・iframe・on属性・javascript: が取り除かれる');
+ok(htmlMsg && htmlMsg.body.includes('href="https://example.com/a"') && htmlMsg.body.includes('<b>太字</b>'), '安全なリンクと書式は残る');
+const adminCodeMsg = inbox3.body.messages.find((m) => m.id === adminCode.body.id);
+ok(adminCodeMsg && adminCodeMsg.code === '778899' && adminCodeMsg.senderName === '管理者', '管理者の認証コードは受信箱で見える（送り手の既定名は管理者）');
+const byCardMsg = inbox3.body.messages.find((m) => m.id === byCard.body.id);
+ok(byCardMsg && byCardMsg.senderType === 'app' && byCardMsg.appName === '機密テスト' && byCardMsg.code === '112233', 'カードIDで送ったメッセージもアプリ名つきで届く');
+
+// 登録前のカードにも管理者は送れる（登録すると届いて見える）
+const pendingIssue = await call('POST', '/api/admin/cards', { userId, templateId: 'default-access-pass', claimDays: 3 }, admin);
+ok(pendingIssue.status === 201, '登録待ちのカードを発行できる');
+const pendingMsg = await call('POST', `/api/admin/cards/${pendingIssue.body.card.id}/messages`, { title: '登録前のお知らせ' }, admin);
+ok(pendingMsg.status === 201, '登録前のカードにも管理者はメッセージを送れる');
 
 // 11. 統計と管理者の検証
 const me1 = await call('GET', '/api/auth/me', undefined, user);

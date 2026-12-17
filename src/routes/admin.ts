@@ -11,6 +11,7 @@ import {
 } from '../lib/crypto';
 import { HttpError, json } from '../lib/http';
 import { route } from '../lib/router';
+import { insertMessage, parseMessage } from '../lib/messages';
 import { createSession } from '../lib/session';
 import { newId, nowSec } from '../lib/util';
 import { asObject, optEpoch, optStr, str } from '../lib/validate';
@@ -307,6 +308,27 @@ async function verifyCard(ctx: Ctx) {
   });
 }
 
+
+// ---- 管理者からのメッセージ（テキスト・HTML・認証コード）----------------------
+
+/**
+ * 管理者がカード宛てにメッセージを送る。カードのIDがわかれば送れる（登録前のカードにも送れる。
+ * 利用者がカードを登録すると、受信箱に届いて見えるようになる）。
+ * 表示名（senderName）は省略時「管理者」。
+ */
+async function adminSendMessage(ctx: Ctx) {
+  const b = asObject(ctx.body);
+  const card = await ctx.env.DB.prepare('SELECT id FROM cards WHERE id = ?')
+    .bind(ctx.params.id)
+    .first<{ id: string }>();
+  if (!card) throw new HttpError(404, 'card_not_found');
+  const senderName = b.senderName === undefined ? '管理者' : str(b.senderName, 'sender_name', 1, 40);
+  const now = nowSec();
+  const msg = parseMessage(b, now);
+  const sent = await insertMessage(ctx.env, card.id, { type: 'admin', name: senderName }, msg, now);
+  return json(sent, 201);
+}
+
 export const adminRoutes: Route[] = [
   route('POST', '/api/admin/login', 'none', adminLogin),
 
@@ -327,5 +349,6 @@ export const adminRoutes: Route[] = [
   route('POST', '/api/admin/cards/verify', 'admin', verifyCard),
   route('POST', '/api/admin/cards/:id/status', 'admin', setCardStatus),
   route('POST', '/api/admin/cards/:id/unlock', 'admin', unlockCard),
+  route('POST', '/api/admin/cards/:id/messages', 'admin', adminSendMessage),
 ];
 

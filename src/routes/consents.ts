@@ -3,7 +3,10 @@ import { route } from '../lib/router';
 import { nowSec } from '../lib/util';
 import type { Ctx, Route } from '../types';
 
-/** 自分が許可した外部連携（OAuth 2.0 の同意）の一覧 */
+/**
+ * 自分が許可した外部連携（OAuth 2.0 の同意）の一覧。
+ * cardId が null のものは「すべてのカード宛ての受け取り」（card:message）。
+ */
 async function listConsents(ctx: Ctx) {
   const { results } = await ctx.env.DB.prepare(
     `SELECT k.id, k.card_id AS cardId, k.scope, k.created_at AS createdAt,
@@ -25,7 +28,10 @@ async function revokeConsent(ctx: Ctx) {
     .bind(now, ctx.params.id, ctx.subject!.id)
     .run();
   if (r.meta.changes === 0) throw new HttpError(404, 'not_found');
-  await ctx.env.DB.prepare('UPDATE oauth_tokens SET revoked = 1 WHERE consent_id = ?').bind(ctx.params.id).run();
+  await ctx.env.DB.batch([
+    ctx.env.DB.prepare('UPDATE oauth_tokens SET revoked = 1 WHERE consent_id = ?').bind(ctx.params.id),
+    ctx.env.DB.prepare('UPDATE oauth_refresh_tokens SET revoked = 1 WHERE consent_id = ?').bind(ctx.params.id),
+  ]);
   return json({ ok: true });
 }
 

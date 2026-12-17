@@ -296,3 +296,54 @@ Content-Type: application/json
 - 既存の連携アプリは、そのまま従来どおり使えます。新しい種類（例：`card:pass`）を使うアプリは、管理画面で新しく登録してください（登録後に許可する種類は変更できません）。
 - 0004 マイグレーションの適用が必要です：`npx wrangler d1 execute persol-db --remote --file=./migrations/0004_messages_and_pass.sql`
 - 認証コードの計算は、外部アプリの認証アプリ（TOTP 標準）とは互換性がありません（HMAC-SHA256・30秒・6桁の独自方式）。
+
+---
+
+## v5：管理者からのメッセージ・HTML・カードIDだけで送る・受け取り専用の連携・OAuth の強化
+
+詳しい送り方は **`mailguide.md`** を見てください。受信箱（`ui/inbox/index.html`）は Material Design 3 に沿った参照実装です。
+
+### 変更の要点
+
+- **管理者からメッセージを送れるようになった。** `POST /api/admin/cards/:id/messages`。テキスト（`format: text`）でも HTML（`format: html`）でも、認証コード（`kind: auth_code`）でも送れます。登録前のカードにも送れます。
+- **HTML メッセージ。** 保存時に許可リスト方式で無害化します（script・style・iframe・on* 属性・javascript: の link は除去）。表示は sandbox 付きの iframe で行ってください。
+- **カードIDだけで送れる（利用者の同意なし）。** `POST /oauth/messages/by-card`。カードIDは印刷されて見えるため、**アプリの `client_id` と `client_secret` も必要**にしています（カードIDだけでは誰でも送れてしまうため）。
+- **受け取り専用の同意（card:message）。** 同意画面はカードを選ばせません（`POST /api/oauth/request` が `needsCard: false` を返す）。同意したら、利用者のウォレットのどのカード宛てにも送れます。一覧では「すべてのカード」と表示されます（`cardId: null`）。
+- **外部アプリ登録の 500 エラーを修正。** 戻り先（redirect_uri）が URL として不正だと、`new URL()` の例外で 500 になっていました。今は `400 invalid_redirect_uri` を返します。
+- **OAuth 2.0 の強化。**
+  - `userinfo` の `sub` を「利用者 × アプリ」で安定した値にした（以前はトークンごとに変わっていた）。
+  - 更新トークン（`grant_type=refresh_token`）。使うたびに替わり、再使用されたら系統（同じ認可コードから出たもの）を全部無効にします。PIN が必要な種類（card:auth・card:pass）は更新トークンを出しません（確認のたびに PIN を求めるため）。
+  - 認可コードの再使用は、そのコードから出したトークンだけを無効にします（RFC 6749 4.1.2）。
+  - 取り消し（`POST /oauth/revoke`、RFC 7009）。
+  - クライアント認証に Basic 認証（`client_secret_basic`）を追加。本文の `client_id`・`client_secret` も従来どおり使えます。
+  - 受信箱の一覧に送り手の種類（`senderType`）・表示名（`senderName`）・形式（`format`）を追加。`appName` は互換のため残しています。
+
+### API の追加・変更
+
+| 区分 | メソッド | パス | 内容 |
+|---|---|---|---|
+| 管理者 | POST | `/api/admin/cards/:id/messages` | 管理者からのメッセージ（テキスト・HTML・認証コード） |
+| 外部 | POST | `/oauth/messages/by-card` | カードIDと `client_id`・`client_secret` で送る（同意なし） |
+| 外部 | POST | `/oauth/token` | `refresh_token` の種類を追加。Basic 認証に対応 |
+| 外部 | POST | `/oauth/revoke` | トークンを取り消す（RFC 7009） |
+| 外部 | GET | `/oauth/userinfo` | `sub` が安定した値に。card:message のときは `card` を返さない |
+| 外部 | POST | `/oauth/messages` | 同意が「すべてのカード」なら、ウォレットのどのカードにも送れる |
+| 利用者 | POST | `/api/oauth/request` | `needsCard`・`requiresPin` を追加。card:message は `cards: []` |
+
+### 既存DBの更新（必須）
+
+```bash
+npx wrangler d1 execute persol-db --remote --file=./migrations/0005_admin_html_messages_oauth.sql
+```
+
+0004 まで適用済みであることが前提です。同意・メッセージ・トークンは残ります（テーブルを作り直して移します）。新規インストールは `schema.sql` を使います。
+
+### Apps Script
+
+`apps-script/Code.gs` は変更していません（`/api/` と `/oauth/` の中継はそのまま使えます）。再デプロイは不要です。
+
+### 注意
+
+- `messages` と `consents` を作り直すため、マイグレーションの実行中は短時間、書き込みを止めてください。
+- 既存の連携アプリは、そのまま使えます。`card:message` で「カード番号つきの同意」をしていた利用者も、従来どおり送れます。
+- 受信箱（`ui/inbox/index.html`）の `PROXY_URL` を、ご自分の Apps Script の URL に変えてください。

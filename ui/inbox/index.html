@@ -1,0 +1,536 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>受信箱</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&family=Noto+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,400,0,0&display=block" rel="stylesheet">
+<style>
+/*
+ * 受信箱（Material Design 3 準拠の参照実装）
+ *  - 色・形・余白・タイポグラフィは MD3 のトークン（primary / surface / on-surface など）で統一
+ *  - 明るさは OS の設定（prefers-color-scheme）に合わせる
+ *  - 送られたHTMLは sandbox 付き iframe に入れ、スクリプトや外部通信を遮断する
+ */
+:root {
+  --md-primary: #6750a4;
+  --md-on-primary: #ffffff;
+  --md-primary-container: #eaddff;
+  --md-on-primary-container: #21005d;
+  --md-secondary-container: #e8def8;
+  --md-on-secondary-container: #1d192b;
+  --md-tertiary: #7d5260;
+  --md-surface: #fef7ff;
+  --md-surface-container-low: #f7f2fa;
+  --md-surface-container: #f3edf7;
+  --md-surface-container-high: #ece6f0;
+  --md-surface-container-highest: #e6e0e9;
+  --md-on-surface: #1d1b20;
+  --md-on-surface-variant: #49454f;
+  --md-outline: #79747e;
+  --md-outline-variant: #cac4d0;
+  --md-error: #b3261e;
+  --md-unread: #6750a4;
+  --md-elevation-1: 0 1px 2px rgba(0,0,0,.3), 0 1px 3px 1px rgba(0,0,0,.15);
+  --md-elevation-3: 0 1px 3px rgba(0,0,0,.3), 0 4px 8px 3px rgba(0,0,0,.15);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --md-primary: #d0bcff;
+    --md-on-primary: #381e72;
+    --md-primary-container: #4f378b;
+    --md-on-primary-container: #eaddff;
+    --md-secondary-container: #4a4458;
+    --md-on-secondary-container: #e8def8;
+    --md-tertiary: #efb8c8;
+    --md-surface: #141218;
+    --md-surface-container-low: #1d1b20;
+    --md-surface-container: #211f26;
+    --md-surface-container-high: #2b2930;
+    --md-surface-container-highest: #36343b;
+    --md-on-surface: #e6e1e5;
+    --md-on-surface-variant: #cac4d0;
+    --md-outline: #938f99;
+    --md-outline-variant: #49454f;
+    --md-error: #f2b8b5;
+    --md-unread: #d0bcff;
+    color-scheme: dark;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  font-family: Roboto, "Noto Sans JP", system-ui, sans-serif;
+  background: var(--md-surface);
+  color: var(--md-on-surface);
+  font-size: 1rem;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+.material-symbols-outlined {
+  font-family: "Material Symbols Outlined";
+  
+  font-weight: normal; font-style: normal; font-size: 24px; line-height: 1;
+  letter-spacing: normal; text-transform: none; display: inline-block; white-space: nowrap;
+  word-wrap: normal; direction: ltr; -webkit-font-feature-settings: "liga"; font-feature-settings: "liga";
+  font-variation-settings: "FILL" 0, "wght" 400, "GRAD" 0, "opsz" 24;
+}
+button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
+button:focus-visible, a:focus-visible, .item:focus-visible { outline: 2px solid var(--md-primary); outline-offset: 2px; }
+
+/* ---- トップアプリバー ---- */
+.top-app-bar {
+  position: sticky; top: 0; z-index: 5;
+  display: flex; align-items: center; gap: 4px;
+  padding: env(safe-area-inset-top, 0px) 12px 0 4px;
+  height: calc(64px + env(safe-area-inset-top, 0px));
+  background: var(--md-surface); color: var(--md-on-surface);
+}
+.top-app-bar h1 { font-size: 22px; line-height: 28px; font-weight: 400; margin: 0 0 0 4px; flex: 1; }
+.icon-btn {
+  width: 40px; height: 40px; border-radius: 999px; display: grid; place-items: center;
+  color: var(--md-on-surface-variant);
+}
+.icon-btn:hover { background: color-mix(in srgb, var(--md-on-surface) 8%, transparent); }
+
+/* ---- フィルターチップ ---- */
+.chips { display: flex; gap: 8px; padding: 8px 16px 12px; overflow-x: auto; scrollbar-width: none; }
+.chip {
+  height: 32px; padding: 0 16px; border-radius: 8px; border: 1px solid var(--md-outline);
+  font-size: 14px; font-weight: 500; color: var(--md-on-surface-variant); white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 6px;
+}
+.chip[aria-selected="true"] { background: var(--md-secondary-container); color: var(--md-on-secondary-container); border-color: transparent; }
+.chip .material-symbols-outlined { font-size: 18px; }
+
+/* ---- 一覧（MD3 のリスト項目） ---- */
+.list { list-style: none; margin: 0; padding: 0 0 96px; max-width: 720px; margin-inline: auto; }
+.item {
+  display: flex; align-items: center; gap: 16px; min-height: 72px; padding: 12px 16px;
+  cursor: pointer; position: relative; border-radius: 0;
+}
+.item:hover { background: color-mix(in srgb, var(--md-on-surface) 6%, transparent); }
+.avatar {
+  width: 40px; height: 40px; border-radius: 50%; flex: none; display: grid; place-items: center;
+  background: var(--md-primary-container); color: var(--md-on-primary-container);
+  font-weight: 500; font-size: 16px;
+}
+.avatar.admin { background: var(--md-tertiary); color: var(--md-surface); }
+.avatar.auth { background: var(--md-secondary-container); color: var(--md-on-secondary-container); }
+.body { flex: 1; min-width: 0; }
+.headline {
+  font-size: 16px; line-height: 24px; color: var(--md-on-surface);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.item.unread .headline { font-weight: 700; }
+.support {
+  font-size: 14px; line-height: 20px; color: var(--md-on-surface-variant);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.meta { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; flex: none; }
+.time { font-size: 12px; color: var(--md-on-surface-variant); }
+.unread-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--md-unread); }
+.badge {
+  font-size: 12px; font-weight: 500; padding: 2px 8px; border-radius: 8px;
+  background: var(--md-secondary-container); color: var(--md-on-secondary-container);
+}
+.badge.expired { background: var(--md-surface-container-highest); color: var(--md-on-surface-variant); }
+.empty { text-align: center; color: var(--md-on-surface-variant); padding: 64px 24px; }
+.empty .material-symbols-outlined { font-size: 48px; color: var(--md-outline); }
+
+/* ---- 詳細（ダイアログ） ---- */
+dialog.detail {
+  border: 0; padding: 0; margin: auto; width: min(680px, 100vw); max-height: 100vh;
+  background: var(--md-surface-container-low); color: var(--md-on-surface);
+  border-radius: 28px; box-shadow: var(--md-elevation-3);
+}
+@media (max-width: 600px) {
+  dialog.detail { width: 100vw; height: 100vh; max-height: none; border-radius: 0; }
+}
+dialog.detail::backdrop { background: rgba(0,0,0,.32); }
+.dlg-head { display: flex; align-items: center; gap: 8px; padding: 12px 8px 8px 8px; }
+.dlg-head h2 { font-size: 22px; line-height: 28px; font-weight: 400; margin: 0; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.dlg-body { padding: 8px 24px 24px; overflow: auto; }
+.sender { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+.sender .sub { font-size: 14px; color: var(--md-on-surface-variant); }
+.sender .name { font-size: 16px; font-weight: 500; }
+.text-body { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 16px; line-height: 1.7; }
+.html-frame { width: 100%; min-height: 240px; border: 0; background: #fff; border-radius: 16px; color-scheme: light; }
+
+/* 認証コードのカード */
+.code-card {
+  background: var(--md-primary-container); color: var(--md-on-primary-container);
+  border-radius: 16px; padding: 20px; display: flex; flex-direction: column; gap: 12px; margin-bottom: 16px;
+  box-shadow: var(--md-elevation-1);
+}
+.code-card .label { font-size: 14px; font-weight: 500; letter-spacing: .1px; }
+.code-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.code { font-family: "Roboto Mono", ui-monospace, monospace; font-size: 36px; font-weight: 500; letter-spacing: 6px; font-variant-numeric: tabular-nums; }
+.ring { position: relative; width: 44px; height: 44px; flex: none; }
+.ring svg { transform: rotate(-90deg); }
+.ring .track { stroke: color-mix(in srgb, currentColor 20%, transparent); }
+.ring .bar { stroke: currentColor; transition: stroke-dashoffset .9s linear; }
+.ring span { position: absolute; inset: 0; display: grid; place-items: center; font-size: 12px; font-weight: 500; }
+.filled-btn, .outlined-btn, .text-btn {
+  height: 40px; padding: 0 24px; border-radius: 999px; font-size: 14px; font-weight: 500;
+  display: inline-flex; align-items: center; gap: 8px;
+}
+.filled-btn { background: var(--md-primary); color: var(--md-on-primary); }
+.outlined-btn { border: 1px solid var(--md-outline); color: var(--md-primary); }
+.text-btn { color: var(--md-primary); padding: 0 12px; }
+.code-note { font-size: 13px; color: var(--md-on-primary-container); opacity: .85; }
+.expired-note { color: var(--md-error); font-size: 14px; }
+
+/* ---- ログイン ---- */
+.login { min-height: 100%; display: grid; place-items: center; padding: 24px; }
+.login-card { width: min(400px, 100%); background: var(--md-surface-container-low); border-radius: 28px; padding: 32px 24px; box-shadow: var(--md-elevation-1); }
+.login-card h1 { font-size: 24px; font-weight: 400; margin: 0 0 16px; }
+.field { position: relative; margin-bottom: 16px; }
+.field input {
+  width: 100%; height: 56px; padding: 22px 16px 6px; border-radius: 4px 4px 0 0;
+  border: 0; border-bottom: 1px solid var(--md-outline); background: var(--md-surface-container-highest);
+  color: var(--md-on-surface); font: inherit; font-size: 16px; outline: none;
+}
+.field input:focus { border-bottom: 2px solid var(--md-primary); }
+.field label { position: absolute; left: 16px; top: 18px; color: var(--md-on-surface-variant); font-size: 16px; pointer-events: none; transition: .15s; }
+.field input:focus + label, .field input:not(:placeholder-shown) + label { top: 6px; font-size: 12px; color: var(--md-primary); }
+.field input:placeholder-shown + label { top: 18px; }
+.error { color: var(--md-error); font-size: 14px; min-height: 20px; margin: 4px 0 12px; }
+
+/* ---- スナックバー ---- */
+.snackbar {
+  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%) translateY(120%);
+  background: color-mix(in srgb, var(--md-on-surface) 92%, var(--md-surface)); color: var(--md-surface);
+  padding: 14px 16px; border-radius: 4px; font-size: 14px; box-shadow: var(--md-elevation-3);
+  transition: transform .25s; z-index: 20; max-width: min(560px, calc(100vw - 32px));
+}
+.snackbar.show { transform: translateX(-50%) translateY(0); }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+
+<!-- ログイン -->
+<section id="login" class="login" hidden>
+  <form class="login-card" id="login-form" autocomplete="on">
+    <h1>ログイン</h1>
+    <div class="field">
+      <input id="user-id" name="username" placeholder=" " required autocomplete="username">
+      <label for="user-id">ユーザーID</label>
+    </div>
+    <div class="field">
+      <input id="password" name="password" type="password" placeholder=" " required autocomplete="current-password">
+      <label for="password">パスワード</label>
+    </div>
+    <div class="error" id="login-error" role="alert"></div>
+    <button class="filled-btn" type="submit">ログイン</button>
+  </form>
+</section>
+
+<!-- 受信箱 -->
+<section id="inbox" hidden>
+  <header class="top-app-bar">
+    <h1>受信箱</h1>
+    <button class="icon-btn" id="refresh" aria-label="更新"><span class="material-symbols-outlined" aria-hidden="true">refresh</span></button>
+    <button class="icon-btn" id="logout" aria-label="ログアウト"><span class="material-symbols-outlined" aria-hidden="true">logout</span></button>
+  </header>
+
+  <div class="chips" role="tablist" aria-label="絞り込み">
+    <button class="chip" role="tab" data-filter="all" aria-selected="true">すべて</button>
+    <button class="chip" role="tab" data-filter="unread" aria-selected="false"><span class="material-symbols-outlined" aria-hidden="true">mark_email_unread</span>未読</button>
+    <button class="chip" role="tab" data-filter="code" aria-selected="false"><span class="material-symbols-outlined" aria-hidden="true">pin</span>認証コード</button>
+  </div>
+
+  <ul class="list" id="list" aria-live="polite"></ul>
+  <div class="empty" id="empty" hidden>
+    <span class="material-symbols-outlined" aria-hidden="true">mail</span>
+    <p>メッセージはまだありません</p>
+  </div>
+</section>
+
+<!-- 詳細 -->
+<dialog class="detail" id="detail" aria-labelledby="detail-title">
+  <div class="dlg-head">
+    <button class="icon-btn" id="detail-close" aria-label="閉じる"><span class="material-symbols-outlined" aria-hidden="true">close</span></button>
+    <h2 id="detail-title"></h2>
+  </div>
+  <div class="dlg-body" id="detail-body"></div>
+</dialog>
+
+<div class="snackbar" id="snackbar" role="status" aria-live="polite"></div>
+
+<script>
+// 設定：Apps Script（プロキシ）の URL。秘密鍵はここには置かない
+const PROXY_URL = window.PERSOL_PROXY_URL || 'https://script.google.com/macros/s/REPLACE_ME/exec';
+const TOKEN_KEY = 'persol.inbox.token';
+
+const $ = (id) => document.getElementById(id);
+let token = sessionStorage.getItem(TOKEN_KEY);
+let messages = [];
+let filter = 'all';
+let openedId = null;
+let ticker = null;
+
+/** Apps Script のプロキシを呼ぶ（text/plain で送り、CORS の事前確認を避ける） */
+async function api(method, path, body) {
+  const res = await fetch(PROXY_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+    body: JSON.stringify({ method, path, body, token: token || undefined }),
+  });
+  return res.json();
+}
+
+function toast(text) {
+  const s = $('snackbar');
+  s.textContent = text;
+  s.classList.add('show');
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => s.classList.remove('show'), 2200);
+}
+
+function fmtTime(sec) {
+  const d = new Date(sec * 1000);
+  const now = new Date();
+  const same = d.toDateString() === now.toDateString();
+  return same
+    ? d.toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleDateString('ja-JP', { month: 'numeric', day: 'numeric' });
+}
+
+function senderInitial(name) {
+  return (name || '?').trim().charAt(0).toUpperCase();
+}
+
+function showLogin() {
+  $('inbox').hidden = true;
+  $('login').hidden = false;
+}
+
+function showInbox() {
+  $('login').hidden = true;
+  $('inbox').hidden = false;
+  load();
+}
+
+/** 受信箱を読み込んで一覧を描く */
+async function load() {
+  const r = await api('GET', '/api/messages');
+  if (r.status === 401) { token = null; sessionStorage.removeItem(TOKEN_KEY); return showLogin(); }
+  messages = (r.body && r.body.messages) || [];
+  render();
+}
+
+function visible() {
+  if (filter === 'unread') return messages.filter((m) => !m.readAt);
+  if (filter === 'code') return messages.filter((m) => m.kind === 'auth_code');
+  return messages;
+}
+
+function render() {
+  const list = $('list');
+  list.replaceChildren();
+  const items = visible();
+  $('empty').hidden = items.length > 0;
+  for (const m of items) {
+    const li = document.createElement('li');
+    li.className = 'item' + (m.readAt ? '' : ' unread');
+    li.tabIndex = 0;
+    li.setAttribute('role', 'button');
+    li.dataset.id = m.id;
+
+    const avatar = document.createElement('div');
+    avatar.className = 'avatar ' + (m.senderType === 'admin' ? 'admin' : m.kind === 'auth_code' ? 'auth' : '');
+    avatar.textContent = senderInitial(m.senderName || m.appName);
+
+    const body = document.createElement('div');
+    body.className = 'body';
+    const headline = document.createElement('div');
+    headline.className = 'headline';
+    headline.textContent = m.title;
+    const support = document.createElement('div');
+    support.className = 'support';
+    const preview = m.format === 'html' ? m.body.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim() : m.body;
+    support.textContent = (m.senderName || m.appName || '') + (preview ? ' ・ ' + preview : '');
+    body.append(headline, support);
+
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const time = document.createElement('div');
+    time.className = 'time';
+    time.textContent = fmtTime(m.createdAt);
+    meta.append(time);
+    if (m.kind === 'auth_code') {
+      const b = document.createElement('span');
+      b.className = 'badge' + (m.expired ? ' expired' : '');
+      b.textContent = m.expired ? '期限切れ' : '認証コード';
+      meta.append(b);
+    } else if (!m.readAt) {
+      const dot = document.createElement('span');
+      dot.className = 'unread-dot';
+      dot.setAttribute('aria-label', '未読');
+      meta.append(dot);
+    }
+
+    li.append(avatar, body, meta);
+    li.addEventListener('click', () => open(m.id));
+    li.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(m.id); } });
+    list.append(li);
+  }
+}
+
+/** 詳細を開く（既読にする。認証コードは期限まで残りを表示） */
+async function open(id) {
+  const m = messages.find((x) => x.id === id);
+  if (!m) return;
+  openedId = id;
+  $('detail-title').textContent = m.title;
+  const box = $('detail-body');
+  box.replaceChildren();
+
+  const sender = document.createElement('div');
+  sender.className = 'sender';
+  const av = document.createElement('div');
+  av.className = 'avatar ' + (m.senderType === 'admin' ? 'admin' : m.kind === 'auth_code' ? 'auth' : '');
+  av.textContent = senderInitial(m.senderName || m.appName);
+  const who = document.createElement('div');
+  const nm = document.createElement('div');
+  nm.className = 'name';
+  nm.textContent = m.senderName || m.appName || '';
+  const sb = document.createElement('div');
+  sb.className = 'sub';
+  sb.textContent = fmtTime(m.createdAt) + (m.senderType === 'admin' ? ' ・ 管理者からのお知らせ' : ' ・ 連携アプリ');
+  who.append(nm, sb);
+  sender.append(av, who);
+  box.append(sender);
+
+  if (m.kind === 'auth_code') box.append(codeCard(m));
+
+  if (m.body) {
+    if (m.format === 'html') {
+      box.append(htmlFrame(m.body));
+    } else {
+      const t = document.createElement('div');
+      t.className = 'text-body';
+      t.textContent = m.body;
+      box.append(t);
+    }
+  }
+
+  $('detail').showModal();
+  if (!m.readAt) {
+    m.readAt = Math.floor(Date.now() / 1000);
+    render();
+    api('POST', `/api/messages/${id}/read`).catch(() => {});
+  }
+}
+
+/** 認証コードの表示（残り時間の輪・コピー・期限切れ） */
+function codeCard(m) {
+  const card = document.createElement('div');
+  card.className = 'code-card';
+  const label = document.createElement('div');
+  label.className = 'label';
+  label.textContent = '認証コード';
+  const row = document.createElement('div');
+  row.className = 'code-row';
+  const code = document.createElement('div');
+  code.className = 'code';
+  code.textContent = m.code || '------';
+  const ring = document.createElement('div');
+  ring.className = 'ring';
+  const total = Math.max(1, (m.expiresAt || 0) - m.createdAt);
+  ring.innerHTML =
+    '<svg width="44" height="44" viewBox="0 0 44 44"><circle class="track" cx="22" cy="22" r="19" fill="none" stroke-width="4"/>' +
+    '<circle class="bar" cx="22" cy="22" r="19" fill="none" stroke-width="4" stroke-linecap="round" stroke-dasharray="119.38"/></svg><span></span>';
+  row.append(code, ring);
+  const note = document.createElement('div');
+  note.className = 'code-note';
+  const copy = document.createElement('button');
+  copy.className = 'outlined-btn';
+  copy.style.color = 'inherit';
+  copy.style.alignSelf = 'flex-start';
+  copy.innerHTML = '<span class="material-symbols-outlined" aria-hidden="true">content_copy</span>コピー';
+  copy.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(m.code || ''); toast('認証コードをコピーしました'); }
+    catch { toast('コピーできませんでした'); }
+  });
+  card.append(label, row, note, copy);
+
+  const tick = () => {
+    const left = (m.expiresAt || 0) - Math.floor(Date.now() / 1000);
+    const bar = ring.querySelector('.bar');
+    const txt = ring.querySelector('span');
+    if (left <= 0 || !m.code) {
+      note.className = 'expired-note';
+      note.textContent = '有効期限が切れています';
+      code.textContent = '------';
+      bar.style.strokeDashoffset = 119.38;
+      txt.textContent = '0';
+      copy.hidden = true;
+      clearInterval(ticker);
+      return;
+    }
+    note.textContent = `あと ${left} 秒で有効期限が切れます`;
+    bar.style.strokeDashoffset = 119.38 * (1 - left / total);
+    txt.textContent = String(left);
+  };
+  tick();
+  clearInterval(ticker);
+  ticker = setInterval(tick, 1000);
+  return card;
+}
+
+/** HTML の本文：sandbox（スクリプト・フォーム・外部との通信を禁止）の iframe に入れる */
+function htmlFrame(html) {
+  const f = document.createElement('iframe');
+  f.className = 'html-frame';
+  f.setAttribute('sandbox', '');
+  f.setAttribute('referrerpolicy', 'no-referrer');
+  f.setAttribute('title', 'メッセージの本文');
+  f.srcdoc =
+    '<!doctype html><html><head><meta charset="utf-8">' +
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; style-src \'unsafe-inline\'">' +
+    '<style>body{margin:0;padding:16px;font-family:Roboto,"Noto Sans JP",sans-serif;font-size:16px;line-height:1.7;color:#1d1b20;background:#fff;overflow-wrap:anywhere}' +
+    'a{color:#6750a4}table{border-collapse:collapse}td,th{border:1px solid #cac4d0;padding:4px 8px}pre,code{font-family:monospace}</style>' +
+    '</head><body>' + html + '</body></html>';
+  f.addEventListener('load', () => {
+    try { f.style.height = Math.min(f.contentDocument.body.scrollHeight + 32, 800) + 'px'; } catch { /* sandbox 内は読めないのが正常 */ }
+  });
+  return f;
+}
+
+// ---- 操作 ----
+$('login-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  $('login-error').textContent = '';
+  const r = await api('POST', '/api/auth/login', { userId: $('user-id').value.trim(), password: $('password').value });
+  if (r.status !== 200) { $('login-error').textContent = 'ユーザーIDかパスワードが違います'; return; }
+  token = r.body.token;
+  sessionStorage.setItem(TOKEN_KEY, token);
+  $('password').value = '';
+  showInbox();
+});
+$('logout').addEventListener('click', async () => {
+  await api('POST', '/api/auth/logout');
+  token = null;
+  sessionStorage.removeItem(TOKEN_KEY);
+  showLogin();
+});
+$('refresh').addEventListener('click', () => { load(); toast('更新しました'); });
+$('detail-close').addEventListener('click', () => $('detail').close());
+$('detail').addEventListener('close', () => clearInterval(ticker));
+document.querySelectorAll('.chip').forEach((c) => c.addEventListener('click', () => {
+  filter = c.dataset.filter;
+  document.querySelectorAll('.chip').forEach((x) => x.setAttribute('aria-selected', String(x === c)));
+  render();
+}));
+
+if (token) showInbox(); else showLogin();
+</script>
+</body>
+</html>
