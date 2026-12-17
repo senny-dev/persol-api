@@ -1,4 +1,4 @@
-import { generateAuthKey, normalizeAuthKey, sha256Hex, signQrToken, verifyPassword, verifyQrToken } from '../lib/crypto';
+import { cardQr, generateAuthKey, generateCardId, normalizeAuthKey, parseCardQr, sha256Hex, verifyPassword } from '../lib/crypto';
 import { HttpError, json } from '../lib/http';
 import { route } from '../lib/router';
 import { createSession } from '../lib/session';
@@ -172,7 +172,7 @@ async function issueCard(ctx: Ctx) {
     .first<{ design: string }>();
   if (!tpl) throw new HttpError(404, 'template_not_found');
 
-  const cardId = newId();
+  const cardId = generateCardId();
   const now = nowSec();
   await env.DB.prepare(
     `INSERT INTO cards (id, user_id, template_id, design_snapshot, status, issued_by, issued_at, expires_at)
@@ -181,7 +181,7 @@ async function issueCard(ctx: Ctx) {
     .bind(cardId, user.id, templateId, tpl.design, ctx.subject!.id, now, expiresAt)
     .run();
 
-  const qr = await signQrToken({ cid: cardId, v: 1 }, env.QR_SIGNING_KEY);
+  const qr = await cardQr(cardId, env.QR_SIGNING_KEY);
   return json(
     { card: { id: cardId, userId, templateId, status: 'active', issuedAt: now, expiresAt }, qr },
     201,
@@ -226,14 +226,14 @@ async function setCardStatus(ctx: Ctx) {
 async function verifyCard(ctx: Ctx) {
   const b = asObject(ctx.body);
   const qr = str(b.qr, 'qr', 1, 2000);
-  const payload = await verifyQrToken(qr, ctx.env.QR_SIGNING_KEY);
-  if (!payload || typeof payload.cid !== 'string') return json({ valid: false });
+  const cardId = await parseCardQr(qr, ctx.env.QR_SIGNING_KEY);
+  if (!cardId) return json({ valid: false });
 
   const row = await ctx.env.DB.prepare(
     `SELECT c.status, c.expires_at, c.design_snapshot, c.user_paused, u.user_id
      FROM cards c JOIN users u ON u.id = c.user_id WHERE c.id = ?`,
   )
-    .bind(payload.cid)
+    .bind(cardId)
     .first<{
       status: string;
       expires_at: number | null;

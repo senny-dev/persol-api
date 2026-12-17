@@ -80,18 +80,20 @@ ok(me0.status === 200 && me0.body.user.userId === userId, 'ログイン中のユ
 
 // 5. カード発行（既定テンプレート）→ ユーザーの一覧に出る
 const issued = await call('POST', '/api/admin/cards', { userId, templateId: 'default-access-pass', expiresAt: 4102444800 }, admin);
-ok(issued.status === 201 && issued.body.qr?.startsWith('PSQ1.'), '管理者がカードを発行できる（QR付き）');
+ok(issued.status === 201 && issued.body.qr?.startsWith('PSQ2:'), '管理者がカードを発行できる（QR付き）');
 const cardId = issued.body.card.id;
 const list1 = await call('GET', '/api/cards', undefined, user);
 const mine = list1.body.cards.find((c) => c.id === cardId);
 ok(!!mine && mine.design.html.includes('ACCESS PASS') && mine.hasPin === false, 'ユーザーがカード一覧（HTML デザイン込み）を取得できる');
+ok(/^PASS-[A-HJ-KM-NP-Z2-9]{10}$/.test(cardId), 'カード番号は推測できないランダムな形式');
+ok(issued.body.qr.startsWith('PSQ2:') && issued.body.qr.length < 60, 'QRは短い形式（読み取りやすい）');
 
 // 6. QR での登録（claim）：自分のカードは成功、他人のカードは拒否
 const otherKey = await call('POST', '/api/admin/auth-keys', { note: 'other', maxUses: 1 }, admin);
 const other = await call('POST', '/api/auth/register', { userId: `o${uid}`, password, authKey: otherKey.body.authKey });
 const otherIssued = await call('POST', '/api/admin/cards', { userId: `o${uid}`, templateId: 'default-access-pass' }, admin);
 const claimOther = await call('POST', '/api/cards/claim', { qr: otherIssued.body.qr }, user);
-ok(claimOther.status === 403 && claimOther.body.error === 'card_not_owned', '他人のカードは登録（claim）できない');
+ok(claimOther.status === 403 && claimOther.body.error === 'card_not_owned', '他人のカードは登録（claim）できない' + (claimOther.status === 403 ? '' : ' :: ' + JSON.stringify(claimOther.body) + ' issued=' + JSON.stringify(otherIssued.body).slice(0,200)));
 const claimBad = await call('POST', '/api/cards/claim', { qr: 'PSQ1.broken.sig' }, user);
 ok(claimBad.status === 400 && claimBad.body.error === 'invalid_qr', '不正なQRは拒否される');
 const claimOwn = await call('POST', '/api/cards/claim', { qr: issued.body.qr }, user);
@@ -142,15 +144,46 @@ ok(!list2.body.cards.some((c) => c.id === cardId), '削除したカードは一�
 const back = await call('POST', '/api/cards/claim', { qr: issued.body.qr }, user);
 ok(back.status === 200, 'QRの読み取りで再び登録できる（PINはそのまま）');
 
-// 10. 外部連携（同意の保存と取り消し）
-const consent = await call('POST', '/api/consents', { cardId, appName: 'サンプル連携アプリ', developer: 'example-dev' }, user);
-ok(consent.status === 201 && consent.body.consent.id, '外部連携を許可できる');
-const consents = await call('GET', '/api/consents', undefined, user);
-ok(consents.body.consents.some((c) => c.id === consent.body.consent.id), '許可した外部連携が一覧に出る');
-const revoke = await call('DELETE', `/api/consents/${consent.body.consent.id}`, undefined, user);
-ok(revoke.status === 200, '外部連携を取り消せる');
-const consents2 = await call('GET', '/api/consents', undefined, user);
-ok(!consents2.body.consents.some((c) => c.id === consent.body.consent.id), '取り消した連携は一覧から消える');
+// 10. OAuth 2.0（認可コード＋PKCE）
+const cli = await call('POST', '/api/admin/oauth-clients', { name: 'テスト連携', developer: 'dev', redirectUris: ['https://app.example.com/cb'], confidential: false }, admin);
+ok(cli.status === 201 && cli.body.clientId && cli.body.clientSecret === null, 'OAuthクライアントを登録できる（公開クライアント）');
+const clientId = cli.body.clientId;
+const redirect = 'https://app.example.com/cb';
+const verifier = randomBytes(32).toString('base64url');
+const challenge = createHash('sha256').update(verifier).digest('base64url');
+const reqInfo = await call('POST', '/api/oauth/request', { clientId, redirectUri: redirect, scope: 'card:read', state: 'st1', codeChallenge: challenge, codeChallengeMethod: 'S256' }, user);
+ok(reqInfo.status === 200 && reqInfo.body.client.name === 'テスト連携' && reqInfo.body.cards.some((c) => c.id === cardId), '同意画面用の情報（アプリ名・選べるカード）が取れる');
+const badRedirect = await call('POST', '/api/oauth/request', { clientId, redirectUri: 'https://evil.example/cb', scope: 'card:read' }, user);
+ok(badRedirect.status === 400 && badRedirect.body.error === 'invalid_redirect_uri', '登録されていない戻り先は拒否される');
+const badScope = await call('POST', '/api/oauth/request', { clientId, redirectUri: redirect, scope: 'admin:all' }, user);
+ok(badScope.status === 400 && badScope.body.error === 'invalid_scope', '許可されていないスコープは拒否される');
+const denied = await call('POST', '/api/oauth/authorize', { clientId, redirectUri: redirect, scope: 'card:read', state: 'st2', cardId, approve: false }, user);
+ok(denied.body.redirect.includes('error=access_denied'), '「しない」で拒否の戻り先になる');
+const approved = await call('POST', '/api/oauth/authorize', { clientId, redirectUri: redirect, scope: 'card:read', state: 'st1', codeChallenge: challenge, codeChallengeMethod: 'S256', cardId, approve: true }, user);
+const ru = new URL(approved.body.redirect);
+const code = ru.searchParams.get('code');
+ok(!!code && ru.searchParams.get('state') === 'st1', '「許可する」で認可コードが戻り先に付く（stateつき）');
+const tok = await call('POST', '/oauth/token', { grant_type: 'authorization_code', code, client_id: clientId, redirect_uri: redirect, code_verifier: verifier });
+ok(tok.status === 200 && tok.body.access_token && tok.body.token_type === 'Bearer', 'PKCEつきでアクセストークンに交換できる');
+const replay = await call('POST', '/oauth/token', { grant_type: 'authorization_code', code, client_id: clientId, redirect_uri: redirect, code_verifier: verifier });
+ok(replay.body.error === 'invalid_grant', '認可コードは一度しか使えない');
+const approved2 = await call('POST', '/api/oauth/authorize', { clientId, redirectUri: redirect, scope: 'card:read', state: 'st3', codeChallenge: challenge, codeChallengeMethod: 'S256', cardId, approve: true }, user);
+const code2 = new URL(approved2.body.redirect).searchParams.get('code');
+const badVerifier = await call('POST', '/oauth/token', { grant_type: 'authorization_code', code: code2, client_id: clientId, redirect_uri: redirect, code_verifier: 'wrong-verifier-wrong-verifier-wrong-verifier' });
+ok(badVerifier.body.error === 'invalid_grant', 'PKCEの検証が違うと交換できない');
+const info = await call('GET', '/oauth/userinfo', undefined, tok.body.access_token);
+ok(info.status === 200 && info.body.card.id === cardId && !!info.body.sub, 'アクセストークンでカード情報（userinfo）を取得できる');
+const noTok = await call('GET', '/oauth/userinfo');
+ok(noTok.status === 401, 'トークンなしのuserinfoは拒否される');
+const cons = await call('GET', '/api/consents', undefined, user);
+ok(cons.body.consents.some((c) => c.appName === 'テスト連携'), '外部連携の同意が一覧に出る');
+await call('DELETE', `/api/consents/${cons.body.consents[0].id}`, undefined, user);
+const info2 = await call('GET', '/oauth/userinfo', undefined, tok.body.access_token);
+ok(info2.status === 401, '同意を取り消すとアクセストークンも無効になる');
+const revokeClient = await call('POST', `/api/admin/oauth-clients/${clientId}/revoke`, undefined, admin);
+ok(revokeClient.status === 200, '管理者が連携アプリを無効化できる');
+const badClient = await call('POST', '/api/oauth/request', { clientId, redirectUri: redirect, scope: 'card:read' }, user);
+ok(badClient.status === 400 && badClient.body.error === 'invalid_client', '無効化したアプリは使えない');
 
 // 11. 統計と管理者の検証
 const me1 = await call('GET', '/api/auth/me', undefined, user);

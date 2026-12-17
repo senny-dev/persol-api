@@ -1,5 +1,5 @@
 import { cardToDto, CARD_COLUMNS, isExpired, loadOwnedCard, PIN_LOCK_SECONDS, PIN_MAX_FAILURES, type CardRow } from '../lib/cards';
-import { hashPassword, signAuthToken, verifyPassword, verifyQrToken } from '../lib/crypto';
+import { hashPassword, parseCardQr, signAuthToken, verifyPassword } from '../lib/crypto';
 import { HttpError, json } from '../lib/http';
 import { route } from '../lib/router';
 import { newId, nowSec, pbkdf2Iterations } from '../lib/util';
@@ -28,9 +28,10 @@ async function getCard(ctx: Ctx) {
 async function claimCard(ctx: Ctx) {
   const b = asObject(ctx.body);
   const qr = str(b.qr, 'qr', 1, 2000);
-  const payload = await verifyQrToken(qr, ctx.env.QR_SIGNING_KEY);
-  if (!payload || typeof payload.cid !== 'string') throw new HttpError(400, 'invalid_qr');
-  const row = await loadOwnedCard(ctx.env, payload.cid, ctx.subject!.id);
+  const cardId = await parseCardQr(qr, ctx.env.QR_SIGNING_KEY);
+  if (!cardId) throw new HttpError(400, 'invalid_qr');
+  // 他人のカードは登録させない（所有者が違えば 403）
+  const row = await loadOwnedCard(ctx.env, cardId, ctx.subject!.id);
   await ctx.env.DB.prepare('UPDATE cards SET user_hidden = 0 WHERE id = ?').bind(row.id).run();
   return json({ card: await cardToDto(ctx.env, { ...row, user_hidden: 0 }) });
 }

@@ -1,5 +1,4 @@
 # 既定テンプレート（アクセス許可証）を、schema.sql / migrations 用の SQL に変換する
-# 使い方: python3 scripts/build-default-template.py > /tmp/seed.sql
 import json, pathlib
 
 html = pathlib.Path(__file__).resolve().parent.parent.joinpath('templates/default-access-pass.html').read_text(encoding='utf-8')

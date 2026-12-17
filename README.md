@@ -131,8 +131,7 @@ API_SECRET=dev-api-secret-change-me node scripts/sign.mjs POST /api/auth/login '
 | カード | POST | `/api/cards/:id/pause` | 一時停止・再開（ユーザー操作） |
 | カード | DELETE | `/api/cards/:id` | ウォレットから削除（再登録はQRで可能） |
 | 外部連携 | GET | `/api/consents` | 許可した外部連携の一覧 |
-| 外部連携 | POST | `/api/consents` | 外部連携を許可（カード情報の共有） |
-| 外部連携 | DELETE | `/api/consents/:id` | 外部連携の取り消し |
+| 外部連携 | DELETE | `/api/consents/:id` | 外部連携の取り消し（トークンも無効） |
 | 管理者 | POST | `/api/admin/templates` / `PUT /:id` | HTMLデザインの登録・更新（`design.html` 必須） |
 | 管理者 | POST | `/api/admin/cards/:id/unlock` | PINロックの解除 |
 
@@ -153,3 +152,18 @@ npx wrangler d1 execute persol-db --remote --file=./migrations/0002_wallet_pin_o
 npx wrangler dev --local --port 8787      # 別ターミナル
 API_SECRET=... node scripts/e2e-test.mjs  # 全機能の流れを確認（ALL PASSED で成功）
 ```
+
+### OAuth 2.0（外部アプリ連携）
+
+- 方式：認可コード＋PKCE（S256）。スコープは `card:read` のみ。
+- 連携アプリは管理画面（連携アプリ）で登録します。戻り先（redirect_uri）は登録値と完全一致したものだけ使えます。
+- 公開エンドポイント（署名なし。`/oauth/` 配下）：
+  - `POST /oauth/token`：認可コードをアクセストークンに交換（client_secret、または PKCE の code_verifier）
+  - `GET /oauth/userinfo`：`Authorization: Bearer <アクセストークン>` でカード情報を取得
+- ユーザー側（Apps Script 経由）：`POST /api/oauth/request`（同意画面の情報）、`POST /api/oauth/authorize`（許可／しない）
+- 管理者：`POST /api/admin/oauth-clients`（登録・秘密は一度だけ表示）、`GET` 一覧、`POST /:clientId/revoke`（無効化）
+
+### カードのQRとカード番号
+
+- カード番号は `PASS-` ＋ ランダムな10文字（推測されない）。
+- QRは `PSQ2:<カード番号>:<署名16桁>` の短い形式（読み取りやすさのため）。

@@ -1,5 +1,5 @@
 import { HttpError } from './http';
-import { signQrToken } from './crypto';
+import { cardQr } from './crypto';
 import { nowSec } from './util';
 import type { Env } from '../types';
 
@@ -54,6 +54,6 @@ export async function cardToDto(env: Env, row: CardRow) {
     maxAttempts: PIN_MAX_FAILURES,
     lockedUntil: row.locked_until !== null && row.locked_until > now ? row.locked_until : null,
     design: JSON.parse(row.design_snapshot) as Record<string, unknown>,
-    qr: await signQrToken({ cid: row.id, v: 1 }, env.QR_SIGNING_KEY),
+    qr: await cardQr(row.id, env.QR_SIGNING_KEY),
   };
 }

@@ -87,10 +87,28 @@ export async function verifyPassword(password: string, stored: string): Promise<
   return timingSafeEqual(actual, parts[3]);
 }
 
+/** 紛らわしい文字を除いた 31 種類から、偏りなく n 文字を選ぶ（棄却法で一様に） */
+function randomChars(n: number): string {
+  const alphabetLength = AUTH_KEY_ALPHABET.length; // 31
+  const limit = 256 - (256 % alphabetLength);
+  let out = '';
+  while (out.length < n) {
+    const bytes = crypto.getRandomValues(new Uint8Array(n * 2));
+    for (const b of bytes) {
+      if (b < limit && out.length < n) out += AUTH_KEY_ALPHABET[b % alphabetLength];
+    }
+  }
+  return out;
+}
+
+/** カード番号: PASS-XXXXXXXXXX（推測されないよう、暗号乱数で作る） */
+export function generateCardId(): string {
+  return 'PASS-' + randomChars(10);
+}
+
 /** 認証キー発行: PSK-XXXX-XXXX-XXXX-XXXX（表示用。保存はハッシュ） */
 export function generateAuthKey(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  const chars = [...bytes].map((b) => AUTH_KEY_ALPHABET[b % 32]).join('');
+  const chars = randomChars(16);
   return `PSK-${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}-${chars.slice(12, 16)}`;
 }
 
@@ -122,9 +140,29 @@ async function verifyPrefixed(
   }
 }
 
-/** カードのQRトークン: PSQ1.<payload>.<sig>（ユーザー登録・管理者検証で使う） */
-export const signQrToken = (payload: Record<string, unknown>, key: string) => signPrefixed('PSQ1', payload, key);
-export const verifyQrToken = (token: string, key: string) => verifyPrefixed('PSQ1', token, key);
+/**
+ * カードのQR: PSQ2:<カード番号>:<署名16桁>（短いので、細かく読み取りやすい QR になる）
+ * 署名は カード番号 + 秘密鍵 の HMAC（改ざん・偽造の検出用）
+ */
+export async function cardQr(cardId: string, key: string): Promise<string> {
+  const sig = (await hmacSha256Hex(key, `card:${cardId}`)).slice(0, 16);
+  return `PSQ2:${cardId}:${sig}`;
+}
+
+const CARD_QR_PATTERN = /^PSQ2:(PASS-[A-HJ-KM-NP-Z2-9]{10}):([0-9a-f]{16})$/;
+
+/** QRからカード番号を取り出す（署名が合わなければ null） */
+export async function parseCardQr(token: string, key: string): Promise<string | null> {
+  const m = CARD_QR_PATTERN.exec(token.trim());
+  if (!m) return null;
+  const expected = (await hmacSha256Hex(key, `card:${m[1]}`)).slice(0, 16);
+  return timingSafeEqual(expected, m[2]) ? m[1] : null;
+}
+
+/** PKCE：code_challenge = BASE64URL(SHA256(code_verifier)) */
+export async function s256(verifier: string): Promise<string> {
+  return toBase64Url(new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(verifier))));
+}
 
 /** 本人認証の成功トークン: PSA1.<payload>.<sig>（短時間だけ有効） */
 export const signAuthToken = (payload: Record<string, unknown>, key: string) => signPrefixed('PSA1', payload, key);
