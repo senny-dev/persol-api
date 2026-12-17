@@ -1,4 +1,14 @@
-import { cardQr, generateAuthKey, generateCardId, normalizeAuthKey, parseCardQr, sha256Hex, verifyPassword } from '../lib/crypto';
+import {
+  cardQr,
+  generateAuthKey,
+  generateCardId,
+  generateClaimCode,
+  normalizeAuthKey,
+  normalizeClaimCode,
+  parseCardQr,
+  sha256Hex,
+  verifyPassword,
+} from '../lib/crypto';
 import { HttpError, json } from '../lib/http';
 import { route } from '../lib/router';
 import { createSession } from '../lib/session';
@@ -154,12 +164,33 @@ async function setUserStatus(ctx: Ctx) {
 
 // ---- カード発行 --------------------------------------------------------------
 
-/** テンプレートからユーザーへカードを発行。デザインは発行時点でスナップショット保存 */
+const CLAIM_DEFAULT_DAYS = 7;
+const CLAIM_MAX_DAYS = 90;
+
+/** 登録コードの有効日数（省略時は7日。1〜90日） */
+function claimDays(v: unknown): number {
+  if (v === undefined || v === null) return CLAIM_DEFAULT_DAYS;
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 1 || n > CLAIM_MAX_DAYS) throw new HttpError(400, 'invalid_claim_days');
+  return n;
+}
+
+/** 登録コードのハッシュ（保存用。表記揺れは正規化で吸収してからハッシュする） */
+async function claimHash(code: string): Promise<string> {
+  return sha256Hex(normalizeClaimCode(code) ?? '');
+}
+
+/**
+ * テンプレートからユーザーへカードを発行する。
+ * カードはまだウォレットに入らず、利用者が「登録コード」で登録するまで待機する。
+ * デザインは発行時点でスナップショット保存する。
+ */
 async function issueCard(ctx: Ctx) {
   const b = asObject(ctx.body);
   const userId = str(b.userId, 'user_id', 1, 64);
   const templateId = str(b.templateId, 'template_id', 1, 64);
   const expiresAt = optEpoch(b.expiresAt, 'expires_at');
+  const days = claimDays(b.claimDays);
   const { env } = ctx;
 
   const user = await env.DB.prepare('SELECT id, disabled FROM users WHERE user_id = ?')
@@ -173,19 +204,40 @@ async function issueCard(ctx: Ctx) {
   if (!tpl) throw new HttpError(404, 'template_not_found');
 
   const cardId = generateCardId();
+  const claimCode = generateClaimCode();
   const now = nowSec();
+  const claimExpiresAt = now + days * 86400;
   await env.DB.prepare(
-    `INSERT INTO cards (id, user_id, template_id, design_snapshot, status, issued_by, issued_at, expires_at)
-     VALUES (?, ?, ?, ?, 'active', ?, ?, ?)`,
+    `INSERT INTO cards (id, user_id, template_id, design_snapshot, status, issued_by, issued_at, expires_at,
+                        user_hidden, claim_hash, claim_expires_at)
+     VALUES (?, ?, ?, ?, 'active', ?, ?, ?, 1, ?, ?)`,
   )
-    .bind(cardId, user.id, templateId, tpl.design, ctx.subject!.id, now, expiresAt)
+    .bind(cardId, user.id, templateId, tpl.design, ctx.subject!.id, now, expiresAt, await claimHash(claimCode), claimExpiresAt)
     .run();
 
   const qr = await cardQr(cardId, env.QR_SIGNING_KEY);
   return json(
-    { card: { id: cardId, userId, templateId, status: 'active', issuedAt: now, expiresAt }, qr },
+    {
+      card: { id: cardId, userId, templateId, status: 'active', issuedAt: now, expiresAt, claimPending: true },
+      qr,
+      // 登録コードはこの応答でだけ表示する（利用者へメールなどで届ける）
+      claim: { code: claimCode, expiresAt: claimExpiresAt },
+    },
     201,
   );
+}
+
+/** 登録コードを作り直す。古いコードはすぐ使えなくなる（ウォレットの状態は変えない） */
+async function reissueClaimCode(ctx: Ctx) {
+  const b: Record<string, unknown> = ctx.body === undefined ? {} : asObject(ctx.body);
+  const days = claimDays(b.claimDays);
+  const code = generateClaimCode();
+  const expiresAt = nowSec() + days * 86400;
+  const r = await ctx.env.DB.prepare('UPDATE cards SET claim_hash = ?, claim_expires_at = ? WHERE id = ?')
+    .bind(await claimHash(code), expiresAt, ctx.params.id)
+    .run();
+  if (r.meta.changes === 0) throw new HttpError(404, 'not_found');
+  return json({ claim: { code, expiresAt } });
 }
 
 async function listCards(ctx: Ctx) {
@@ -193,7 +245,8 @@ async function listCards(ctx: Ctx) {
     `SELECT c.id, u.user_id AS userId, c.template_id AS templateId, c.status,
             c.issued_at AS issuedAt, c.expires_at AS expiresAt,
             c.failed_attempts AS failedAttempts, c.locked_until AS lockedUntil,
-            c.user_paused AS userPaused
+            c.user_paused AS userPaused, c.user_hidden AS userHidden,
+            c.claim_expires_at AS claimExpiresAt
      FROM cards c JOIN users u ON u.id = c.user_id
      ORDER BY c.issued_at DESC LIMIT 200`,
   ).all();
@@ -270,6 +323,7 @@ export const adminRoutes: Route[] = [
 
   route('GET', '/api/admin/cards', 'admin', listCards),
   route('POST', '/api/admin/cards', 'admin', issueCard),
+  route('POST', '/api/admin/cards/:id/claim-code', 'admin', reissueClaimCode),
   route('POST', '/api/admin/cards/verify', 'admin', verifyCard),
   route('POST', '/api/admin/cards/:id/status', 'admin', setCardStatus),
   route('POST', '/api/admin/cards/:id/unlock', 'admin', unlockCard),

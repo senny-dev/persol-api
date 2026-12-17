@@ -1,15 +1,23 @@
-import { loadOwnedCard, isExpired, type CardRow } from '../lib/cards';
+import { loadOwnedCard, isExpired } from '../lib/cards';
 import { HttpError, json } from '../lib/http';
-import { randomToken, s256, sha256Hex, timingSafeEqual } from '../lib/crypto';
+import { randomToken, s256, sha256Hex, timingSafeEqual, verifyAuthToken } from '../lib/crypto';
 import { route } from '../lib/router';
 import { newId, nowSec } from '../lib/util';
 import { asObject, bool, optStr, str } from '../lib/validate';
 import type { Ctx, Route } from '../types';
 
-// OAuth 2.0（認可コード＋PKCE）。スコープは card:read のみ
-const SCOPE = 'card:read';
+/**
+ * OAuth 2.0（認可コード＋PKCE）の連携の種類（スコープ）
+ *  - card:read ：カードの情報（認証番号・発行会社・有効期限・状態）を読み取る
+ *  - card:auth ：利用者が PIN で本人確認した結果を渡す（認証するアプリ向け）
+ */
+const SCOPES = ['card:read', 'card:auth'] as const;
+type Scope = (typeof SCOPES)[number];
+const DEFAULT_SCOPES: Scope[] = ['card:read'];
 const CODE_TTL_SECONDS = 300;
 const TOKEN_TTL_SECONDS = 3600;
+
+const isScope = (v: string): v is Scope => (SCOPES as readonly string[]).includes(v);
 
 interface ClientRow {
   id: string;
@@ -18,6 +26,7 @@ interface ClientRow {
   name: string;
   developer: string | null;
   redirect_uris: string;
+  allowed_scopes: string;
   revoked: number;
 }
 
@@ -35,8 +44,12 @@ function assertRedirect(client: ClientRow, redirectUri: string): void {
   if (!allowed.includes(redirectUri)) throw new HttpError(400, 'invalid_redirect_uri');
 }
 
-function assertScope(scope: string): void {
-  if (scope !== SCOPE) throw new HttpError(400, 'invalid_scope');
+/** 要求されたスコープが、このアプリに許可されたものか確かめる */
+function assertScope(client: ClientRow, scope: string): Scope {
+  if (!isScope(scope) || !client.allowed_scopes.split(' ').includes(scope)) {
+    throw new HttpError(400, 'invalid_scope');
+  }
+  return scope;
 }
 
 /** 戻り先に code と state を付ける（既存のクエリは残す） */
@@ -72,12 +85,12 @@ function parseAuthRequest(raw: unknown): AuthRequest {
   };
 }
 
-/** 同意画面に出す情報：アプリ名・開発者・選べるカード */
+/** 同意画面に出す情報：アプリ名・開発者・選べるカード（利用できる状態かどうかも渡す） */
 async function authorizeRequest(ctx: Ctx) {
   const req = parseAuthRequest(ctx.body);
   const client = await findClient(ctx, req.clientId);
   assertRedirect(client, req.redirectUri);
-  assertScope(req.scope);
+  const scope = assertScope(client, req.scope);
   const { results } = await ctx.env.DB.prepare(
     `SELECT id, design_snapshot, status, expires_at, pin_hash, user_paused
      FROM cards WHERE user_id = ? AND user_hidden = 0 ORDER BY issued_at DESC`,
@@ -87,7 +100,7 @@ async function authorizeRequest(ctx: Ctx) {
   const now = nowSec();
   return json({
     client: { name: client.name, developer: client.developer },
-    scope: req.scope,
+    scope,
     cards: results.map((c) => ({
       id: c.id,
       company: (JSON.parse(c.design_snapshot) as { company?: string }).company ?? '',
@@ -99,38 +112,83 @@ async function authorizeRequest(ctx: Ctx) {
   });
 }
 
-/** 同意（許可／しない）。許可なら認可コードを発行し、戻り先の URL を返す */
+/**
+ * 本人認証（PIN）の成功トークン（PSA1）を確かめる。
+ * 同じトークンは一度しか使えない。確認日時（iat）を返す。
+ */
+async function consumeAuthToken(ctx: Ctx, token: unknown, cardId: string): Promise<number> {
+  if (typeof token !== 'string' || token === '') throw new HttpError(403, 'pin_required');
+  const payload = await verifyAuthToken(token, ctx.env.QR_SIGNING_KEY);
+  const now = nowSec();
+  const iat = payload?.iat;
+  const exp = payload?.exp;
+  if (
+    !payload ||
+    payload.uid !== ctx.subject!.id ||
+    payload.cid !== cardId ||
+    typeof iat !== 'number' ||
+    typeof exp !== 'number' ||
+    exp <= now
+  ) {
+    throw new HttpError(403, 'invalid_auth_token');
+  }
+  try {
+    await ctx.env.DB.prepare('INSERT INTO nonces (nonce, expires_at) VALUES (?, ?)')
+      .bind('authtok:' + (await sha256Hex(token)), exp + 60)
+      .run();
+  } catch (e) {
+    if (String(e).includes('UNIQUE')) throw new HttpError(403, 'auth_token_used');
+    throw e;
+  }
+  return iat;
+}
+
+/**
+ * 同意（許可／しない）。許可なら認可コードを発行し、戻り先の URL を返す。
+ * card:auth は、先に PIN で本人確認して得た authToken が必要。
+ */
 async function authorize(ctx: Ctx) {
   const req = parseAuthRequest(ctx.body);
   const b = asObject(ctx.body);
   const approve = bool(b.approve, 'approve');
-  const cardId = str(b.cardId, 'card_id', 1, 64);
   const client = await findClient(ctx, req.clientId);
   assertRedirect(client, req.redirectUri);
-  assertScope(req.scope);
+  const scope = assertScope(client, req.scope);
 
   if (!approve) {
-    return json({ redirect: buildRedirect(req.redirectUri, { error: 'access_denied', ...(req.state ? { state: req.state } : {}) }) });
+    return json({
+      redirect: buildRedirect(req.redirectUri, { error: 'access_denied', ...(req.state ? { state: req.state } : {}) }),
+    });
   }
 
+  const cardId = str(b.cardId, 'card_id', 1, 64);
   const row = await loadOwnedCard(ctx.env, cardId, ctx.subject!.id);
   if (row.user_hidden === 1) throw new HttpError(409, 'card_not_in_wallet');
-  if (row.status !== 'active' || isExpired(row as CardRow, nowSec())) throw new HttpError(409, 'card_not_usable');
+  if (row.status !== 'active' || isExpired(row, nowSec())) throw new HttpError(409, 'card_not_usable');
 
-  // 同じ「ユーザー・アプリ・カード」の同意は一つにまとめる
+  let verifiedAt: number | null = null;
+  if (scope === 'card:auth') {
+    if (row.pin_hash === null || row.user_paused === 1) throw new HttpError(409, 'card_not_usable');
+    verifiedAt = await consumeAuthToken(ctx, b.authToken, row.id);
+  }
+
+  // 同じ「ユーザー・アプリ・カード・種類」の同意は一つにまとめる
   let consent = await ctx.env.DB.prepare(
-    'SELECT id FROM consents WHERE user_id = ? AND client_id = ? AND card_id = ? AND revoked_at IS NULL',
+    'SELECT id FROM consents WHERE user_id = ? AND client_id = ? AND card_id = ? AND scope = ? AND revoked_at IS NULL',
   )
-    .bind(ctx.subject!.id, client.id, row.id)
+    .bind(ctx.subject!.id, client.id, row.id, scope)
     .first<{ id: string }>();
   if (!consent) {
     const id = newId();
     await ctx.env.DB.prepare(
-      'INSERT INTO consents (id, user_id, client_id, card_id, scope, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+      'INSERT INTO consents (id, user_id, client_id, card_id, scope, created_at, verified_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
     )
-      .bind(id, ctx.subject!.id, client.id, row.id, SCOPE, nowSec())
+      .bind(id, ctx.subject!.id, client.id, row.id, scope, nowSec(), verifiedAt)
       .run();
     consent = { id };
+  } else if (verifiedAt !== null) {
+    // 認証アプリは、認証するたびに確認日時を更新する
+    await ctx.env.DB.prepare('UPDATE consents SET verified_at = ? WHERE id = ?').bind(verifiedAt, consent.id).run();
   }
 
   const code = randomToken(32);
@@ -178,11 +236,22 @@ async function token(ctx: Ctx) {
     }
   }
 
+  // 連携（同意）が取り消されていないことも確かめる
   const row = await ctx.env.DB.prepare(
-    `SELECT consent_id, client_id, redirect_uri, code_challenge, expires_at, used FROM oauth_codes WHERE code_hash = ?`,
+    `SELECT oc.consent_id, oc.client_id, oc.redirect_uri, oc.code_challenge, oc.expires_at, oc.used, k.scope
+     FROM oauth_codes oc JOIN consents k ON k.id = oc.consent_id
+     WHERE oc.code_hash = ? AND k.revoked_at IS NULL`,
   )
     .bind(await sha256Hex(code))
-    .first<{ consent_id: string; client_id: string; redirect_uri: string; code_challenge: string | null; expires_at: number; used: number }>();
+    .first<{
+      consent_id: string;
+      client_id: string;
+      redirect_uri: string;
+      code_challenge: string | null;
+      expires_at: number;
+      used: number;
+      scope: string;
+    }>();
   if (!row || row.used === 1 || row.expires_at <= nowSec() || row.client_id !== client.id || row.redirect_uri !== redirectUri) {
     return oauthError('invalid_grant');
   }
@@ -207,33 +276,62 @@ async function token(ctx: Ctx) {
   )
     .bind(await sha256Hex(access), row.consent_id, nowSec() + TOKEN_TTL_SECONDS)
     .run();
-  return json({ access_token: access, token_type: 'Bearer', expires_in: TOKEN_TTL_SECONDS, scope: SCOPE });
+  return json({ access_token: access, token_type: 'Bearer', expires_in: TOKEN_TTL_SECONDS, scope: row.scope });
 }
 
-/** ユーザー情報（カード情報）。Bearer のアクセストークンが必要 */
+/**
+ * ユーザー情報。Bearer のアクセストークンが必要。
+ *  - card:read ：カードの情報
+ *  - card:auth ：本人確認の結果（確認日時）。カードが今も利用できるかで verified を決める
+ */
 async function userinfo(ctx: Ctx) {
   const m = /^Bearer\s+(\S+)$/.exec(ctx.req.headers.get('Authorization') ?? '');
   if (!m) return json({ error: 'invalid_token' }, 401);
   const row = await ctx.env.DB.prepare(
-    `SELECT k.user_id, k.card_id, t.expires_at
+    `SELECT k.user_id, k.card_id, k.scope, k.verified_at, t.expires_at
      FROM oauth_tokens t JOIN consents k ON k.id = t.consent_id
      WHERE t.token_hash = ? AND t.revoked = 0 AND k.revoked_at IS NULL`,
   )
     .bind(await sha256Hex(m[1]))
-    .first<{ user_id: string; card_id: string; expires_at: number }>();
+    .first<{ user_id: string; card_id: string; scope: string; verified_at: number | null; expires_at: number }>();
   if (!row || row.expires_at <= nowSec()) return json({ error: 'invalid_token' }, 401);
 
   const card = await ctx.env.DB.prepare(
-    'SELECT id, design_snapshot, status, issued_at, expires_at FROM cards WHERE id = ?',
+    'SELECT id, design_snapshot, status, issued_at, expires_at, pin_hash, user_paused, user_hidden FROM cards WHERE id = ?',
   )
     .bind(row.card_id)
-    .first<{ id: string; design_snapshot: string; status: string; issued_at: number; expires_at: number | null }>();
+    .first<{
+      id: string;
+      design_snapshot: string;
+      status: string;
+      issued_at: number;
+      expires_at: number | null;
+      pin_hash: string | null;
+      user_paused: number;
+      user_hidden: number;
+    }>();
   if (!card) return json({ error: 'invalid_token' }, 401);
+
+  const now = nowSec();
+  const expired = card.expires_at !== null && card.expires_at <= now;
   const design = JSON.parse(card.design_snapshot) as { company?: string; title?: string };
+  // ユーザーを特定しない識別子（アプリごとに変わる）
+  const sub = (await sha256Hex(`${row.user_id}|${m[1].slice(0, 8)}`)).slice(0, 24);
+
+  if (row.scope === 'card:auth') {
+    const usable =
+      card.status === 'active' && !expired && card.user_paused === 0 && card.user_hidden === 0 && card.pin_hash !== null;
+    return json({
+      sub,
+      scope: row.scope,
+      auth: { verified: row.verified_at !== null && usable, method: 'pin', verifiedAt: row.verified_at },
+      card: { title: design.title ?? '', company: design.company ?? '', status: card.status, expired },
+    });
+  }
+
   return json({
-    // ユーザーを特定しない識別子（アプリごとに変わる）
-    sub: (await sha256Hex(`${row.user_id}|${m[1].slice(0, 8)}`)).slice(0, 24),
-    scope: SCOPE,
+    sub,
+    scope: row.scope,
     card: {
       id: card.id,
       title: design.title ?? '',
@@ -241,18 +339,31 @@ async function userinfo(ctx: Ctx) {
       status: card.status,
       issuedAt: card.issued_at,
       expiresAt: card.expires_at,
-      expired: card.expires_at !== null && card.expires_at <= nowSec(),
+      expired,
     },
   });
 }
 
 // ---- 管理者：クライアント（連携アプリ）の登録 ----
 
+/** 登録時に許可する連携の種類（省略時は card:read のみ） */
+function parseScopes(v: unknown): Scope[] {
+  if (v === undefined) return [...DEFAULT_SCOPES];
+  if (!Array.isArray(v) || v.length === 0 || v.length > SCOPES.length) throw new HttpError(400, 'invalid_scopes');
+  const out: Scope[] = [];
+  for (const s of v) {
+    if (typeof s !== 'string' || !isScope(s)) throw new HttpError(400, 'invalid_scopes');
+    if (!out.includes(s)) out.push(s);
+  }
+  return SCOPES.filter((s) => out.includes(s));
+}
+
 async function createClient(ctx: Ctx) {
   const b = asObject(ctx.body);
   const name = str(b.name, 'name', 1, 100);
   const developer = optStr(b.developer, 'developer', 100);
   const confidential = b.confidential === undefined ? true : bool(b.confidential, 'confidential');
+  const scopes = parseScopes(b.scopes);
   if (!Array.isArray(b.redirectUris) || b.redirectUris.length === 0 || b.redirectUris.length > 5) {
     throw new HttpError(400, 'invalid_redirect_uris');
   }
@@ -266,22 +377,31 @@ async function createClient(ctx: Ctx) {
   const clientId = 'cli_' + randomToken(16).replace(/[-_]/g, 'x');
   const secret = confidential ? randomToken(32) : null;
   await ctx.env.DB.prepare(
-    `INSERT INTO oauth_clients (id, client_id, client_secret_hash, name, developer, redirect_uris, created_at, revoked)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
+    `INSERT INTO oauth_clients (id, client_id, client_secret_hash, name, developer, redirect_uris, created_at, allowed_scopes, revoked)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)`,
   )
-    .bind(newId(), clientId, secret ? await sha256Hex(secret) : null, name, developer, JSON.stringify(uris), nowSec())
+    .bind(
+      newId(),
+      clientId,
+      secret ? await sha256Hex(secret) : null,
+      name,
+      developer,
+      JSON.stringify(uris),
+      nowSec(),
+      scopes.join(' '),
+    )
     .run();
   // 秘密は、この時だけ表示する（保存はハッシュ）
-  return json({ clientId, clientSecret: secret, redirectUris: uris, confidential }, 201);
+  return json({ clientId, clientSecret: secret, redirectUris: uris, confidential, scopes }, 201);
 }
 
 async function listClients(ctx: Ctx) {
   const { results } = await ctx.env.DB.prepare(
-    `SELECT client_id AS clientId, name, developer, redirect_uris AS redirectUris, revoked, created_at AS createdAt,
-            (client_secret_hash IS NOT NULL) AS confidential
+    `SELECT client_id AS clientId, name, developer, redirect_uris AS redirectUris, allowed_scopes AS scopes,
+            revoked, created_at AS createdAt, (client_secret_hash IS NOT NULL) AS confidential
      FROM oauth_clients ORDER BY created_at DESC`,
-  ).all();
-  return json({ clients: results });
+  ).all<{ scopes: string } & Record<string, unknown>>();
+  return json({ clients: results.map((c) => ({ ...c, scopes: c.scopes.split(' ') })) });
 }
 
 async function revokeClient(ctx: Ctx) {

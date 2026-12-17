@@ -78,26 +78,32 @@ ok(again.status === 403, '使用済みの認証キーは再利用できない');
 const me0 = await call('GET', '/api/auth/me', undefined, user);
 ok(me0.status === 200 && me0.body.user.userId === userId, 'ログイン中のユーザー情報（/me）');
 
-// 5. カード発行（既定テンプレート）→ ユーザーの一覧に出る
+// 5. カード発行（既定テンプレート）。発行直後はウォレットに入らず、登録コードで登録するまで待機する
+const badDays = await call('POST', '/api/admin/cards', { userId, templateId: 'default-access-pass', claimDays: 0 }, admin);
+ok(badDays.status === 400 && badDays.body.error === 'invalid_claim_days', '登録コードの有効日数が範囲外なら拒否される');
 const issued = await call('POST', '/api/admin/cards', { userId, templateId: 'default-access-pass', expiresAt: 4102444800 }, admin);
-ok(issued.status === 201 && issued.body.qr?.startsWith('PSQ2:'), '管理者がカードを発行できる（QR付き）');
+ok(issued.status === 201 && issued.body.qr?.startsWith('PSQ2:'), '管理者がカードを発行できる');
+const regCode = issued.body.claim?.code;
+ok(/^CLM-[A-HJ-KM-NP-Z2-9]{4}(-[A-HJ-KM-NP-Z2-9]{4}){3}$/.test(regCode ?? ''), '登録コードは CLM-XXXX-XXXX-XXXX-XXXX の形式');
 const cardId = issued.body.card.id;
+const list0 = await call('GET', '/api/cards', undefined, user);
+ok(!list0.body.cards.some((c) => c.id === cardId), '発行直後はウォレットに入らない（登録コードで登録するまで待機）');
+ok(/^PASS-[A-HJ-KM-NP-Z2-9]{10}$/.test(cardId), 'カード番号は推測できないランダムな形式');
+ok(issued.body.qr.startsWith('PSQ2:') && issued.body.qr.length < 60, 'QR（カードの表示用）は短い形式');
+
+// 6. 登録コードでの登録：自分のカードは成功、他人のカード・不正なコードは拒否
+const otherKey = await call('POST', '/api/admin/auth-keys', { note: 'other', maxUses: 1 }, admin);
+await call('POST', '/api/auth/register', { userId: `o${uid}`, password, authKey: otherKey.body.authKey });
+const otherIssued = await call('POST', '/api/admin/cards', { userId: `o${uid}`, templateId: 'default-access-pass' }, admin);
+const claimOther = await call('POST', '/api/cards/claim', { code: otherIssued.body.claim.code }, user);
+ok(claimOther.status === 403 && claimOther.body.error === 'card_not_owned', '他人のカードは登録コードでも登録できない');
+const claimBad = await call('POST', '/api/cards/claim', { code: 'CLM-BROK-ENXX-CODE-0000' }, user);
+ok(claimBad.status === 400 && claimBad.body.error === 'invalid_claim_code', '存在しない登録コードは拒否される');
+const claimOwn = await call('POST', '/api/cards/claim', { code: regCode.replace(/-/g, '').toLowerCase() }, user);
+ok(claimOwn.status === 200 && claimOwn.body.card.id === cardId, '自分のカードを登録コードで登録できる（大文字小文字・ハイフン無しも可）');
 const list1 = await call('GET', '/api/cards', undefined, user);
 const mine = list1.body.cards.find((c) => c.id === cardId);
-ok(!!mine && mine.design.html.includes('ACCESS PASS') && mine.hasPin === false, 'ユーザーがカード一覧（HTML デザイン込み）を取得できる');
-ok(/^PASS-[A-HJ-KM-NP-Z2-9]{10}$/.test(cardId), 'カード番号は推測できないランダムな形式');
-ok(issued.body.qr.startsWith('PSQ2:') && issued.body.qr.length < 60, 'QRは短い形式（読み取りやすい）');
-
-// 6. QR での登録（claim）：自分のカードは成功、他人のカードは拒否
-const otherKey = await call('POST', '/api/admin/auth-keys', { note: 'other', maxUses: 1 }, admin);
-const other = await call('POST', '/api/auth/register', { userId: `o${uid}`, password, authKey: otherKey.body.authKey });
-const otherIssued = await call('POST', '/api/admin/cards', { userId: `o${uid}`, templateId: 'default-access-pass' }, admin);
-const claimOther = await call('POST', '/api/cards/claim', { qr: otherIssued.body.qr }, user);
-ok(claimOther.status === 403 && claimOther.body.error === 'card_not_owned', '他人のカードは登録（claim）できない' + (claimOther.status === 403 ? '' : ' :: ' + JSON.stringify(claimOther.body) + ' issued=' + JSON.stringify(otherIssued.body).slice(0,200)));
-const claimBad = await call('POST', '/api/cards/claim', { qr: 'PSQ1.broken.sig' }, user);
-ok(claimBad.status === 400 && claimBad.body.error === 'invalid_qr', '不正なQRは拒否される');
-const claimOwn = await call('POST', '/api/cards/claim', { qr: issued.body.qr }, user);
-ok(claimOwn.status === 200 && claimOwn.body.card.id === cardId, '自分のカードはQRで登録できる');
+ok(!!mine && mine.design.html.includes('ACCESS PASS') && mine.hasPin === false, '登録後、カード一覧（HTML デザイン込み）に出る（PIN は未設定）');
 
 // 7. PIN の設定と本人認証（3回失敗でロック → 管理者が解除 → 成功）
 const noPin = await call('POST', `/api/cards/${cardId}/auth`, { pin: '1234' }, user);
@@ -136,17 +142,26 @@ const authSusp = await call('POST', `/api/cards/${cardId}/auth`, { pin: '1234' }
 ok(authSusp.status === 403 && authSusp.body.error === 'card_suspended', '管理者が停止したカードは認証できない');
 await call('POST', `/api/admin/cards/${cardId}/status`, { status: 'active' }, admin);
 
-// 9. ウォレットから削除（隠す）→ 一覧から消える → QRで戻る
+// 9. ウォレットから削除（隠す）→ 一覧から消える → 登録コードで戻る。再発行すると古いコードは使えない
 const hide = await call('DELETE', `/api/cards/${cardId}`, undefined, user);
 ok(hide.status === 200, 'ウォレットから削除できる');
 const list2 = await call('GET', '/api/cards', undefined, user);
 ok(!list2.body.cards.some((c) => c.id === cardId), '削除したカードは一覧に出ない');
-const back = await call('POST', '/api/cards/claim', { qr: issued.body.qr }, user);
-ok(back.status === 200, 'QRの読み取りで再び登録できる（PINはそのまま）');
+const back = await call('POST', '/api/cards/claim', { code: regCode }, user);
+ok(back.status === 200, '登録コードで再び登録できる（PINはそのまま）');
+const regen = await call('POST', `/api/admin/cards/${cardId}/claim-code`, { claimDays: 3 }, admin);
+ok(regen.status === 200 && regen.body.claim?.code, '管理者が登録コードを再発行できる');
+const oldCodeUse = await call('POST', '/api/cards/claim', { code: regCode }, user);
+ok(oldCodeUse.status === 400 && oldCodeUse.body.error === 'invalid_claim_code', '再発行の前のコードは使えない');
+const newCodeUse = await call('POST', '/api/cards/claim', { code: regen.body.claim.code }, user);
+ok(newCodeUse.status === 200, '再発行した新しいコードで登録できる');
 
 // 10. OAuth 2.0（認可コード＋PKCE）
 const cli = await call('POST', '/api/admin/oauth-clients', { name: 'テスト連携', developer: 'dev', redirectUris: ['https://app.example.com/cb'], confidential: false }, admin);
 ok(cli.status === 201 && cli.body.clientId && cli.body.clientSecret === null, 'OAuthクライアントを登録できる（公開クライアント）');
+ok(JSON.stringify(cli.body.scopes) === '["card:read"]', '連携の種類を指定しなければ card:read のみ許可される');
+const badScopes = await call('POST', '/api/admin/oauth-clients', { name: 'x', redirectUris: ['https://a.example.com/cb'], scopes: ['nope'] }, admin);
+ok(badScopes.status === 400 && badScopes.body.error === 'invalid_scopes', '存在しない連携の種類は登録できない');
 const clientId = cli.body.clientId;
 const redirect = 'https://app.example.com/cb';
 const verifier = randomBytes(32).toString('base64url');
@@ -184,6 +199,38 @@ const revokeClient = await call('POST', `/api/admin/oauth-clients/${clientId}/re
 ok(revokeClient.status === 200, '管理者が連携アプリを無効化できる');
 const badClient = await call('POST', '/api/oauth/request', { clientId, redirectUri: redirect, scope: 'card:read' }, user);
 ok(badClient.status === 400 && badClient.body.error === 'invalid_client', '無効化したアプリは使えない');
+
+// 10b. 本人認証する連携アプリ（card:auth）：PIN で確認 → 認可 → 認証結果を受け取る
+const authCli = await call('POST', '/api/admin/oauth-clients', { name: '認証テスト', developer: 'dev', redirectUris: ['https://auth.example.com/cb'], confidential: false, scopes: ['card:auth'] }, admin);
+ok(authCli.status === 201 && JSON.stringify(authCli.body.scopes) === '["card:auth"]', '本人認証用の連携アプリを登録できる');
+const aId = authCli.body.clientId;
+const aRedirect = 'https://auth.example.com/cb';
+const v2 = randomBytes(32).toString('base64url');
+const c2 = createHash('sha256').update(v2).digest('base64url');
+const notAllowed = await call('POST', '/api/oauth/request', { clientId: aId, redirectUri: aRedirect, scope: 'card:read' }, user);
+ok(notAllowed.status === 400 && notAllowed.body.error === 'invalid_scope', '許可されていない種類（card:read）は使えない');
+const needPin = await call('POST', '/api/oauth/authorize', { clientId: aId, redirectUri: aRedirect, scope: 'card:auth', state: 'a1', codeChallenge: c2, codeChallengeMethod: 'S256', cardId, approve: true }, user);
+ok(needPin.status === 403 && needPin.body.error === 'pin_required', 'PIN による本人確認なしでは認証を許可できない');
+const pinOk = await call('POST', `/api/cards/${cardId}/auth`, { pin: '1234' }, user);
+ok(pinOk.status === 200 && pinOk.body.token?.startsWith('PSA1.'), '同意の前にPINで本人確認できる');
+const authz = await call('POST', '/api/oauth/authorize', { clientId: aId, redirectUri: aRedirect, scope: 'card:auth', state: 'a2', codeChallenge: c2, codeChallengeMethod: 'S256', cardId, approve: true, authToken: pinOk.body.token }, user);
+const acode = new URL(authz.body.redirect ?? 'https://x.invalid/?').searchParams.get('code');
+ok(authz.status === 200 && !!acode, 'PINの認証トークンで許可すると、認可コードが戻る');
+const reuse = await call('POST', '/api/oauth/authorize', { clientId: aId, redirectUri: aRedirect, scope: 'card:auth', state: 'a3', codeChallenge: c2, codeChallengeMethod: 'S256', cardId, approve: true, authToken: pinOk.body.token }, user);
+ok(reuse.status === 403 && reuse.body.error === 'auth_token_used', '認証トークンは一度しか使えない');
+const atok = await call('POST', '/oauth/token', { grant_type: 'authorization_code', code: acode, client_id: aId, redirect_uri: aRedirect, code_verifier: v2 });
+ok(atok.status === 200 && atok.body.scope === 'card:auth', '認証アプリもPKCEでトークンに交換できる（scope=card:auth）');
+const ainfo = await call('GET', '/oauth/userinfo', undefined, atok.body.access_token);
+ok(ainfo.status === 200 && ainfo.body.auth?.verified === true && !!ainfo.body.auth.verifiedAt, '認証結果（verified と確認日時）が取れる');
+ok(ainfo.body.card?.id === undefined && !JSON.stringify(ainfo.body).includes(cardId), '認証アプリにはカード番号を渡さない');
+await call('POST', `/api/admin/cards/${cardId}/status`, { status: 'suspended' }, admin);
+const ainfo2 = await call('GET', '/oauth/userinfo', undefined, atok.body.access_token);
+ok(ainfo2.status === 200 && ainfo2.body.auth?.verified === false, 'カードが停止されると認証結果は無効になる');
+await call('POST', `/api/admin/cards/${cardId}/status`, { status: 'active' }, admin);
+const ainfo3 = await call('GET', '/oauth/userinfo', undefined, atok.body.access_token);
+ok(ainfo3.body.auth?.verified === true, 'カードを有効に戻すと認証結果も戻る');
+const cons2 = await call('GET', '/api/consents', undefined, user);
+ok(cons2.body.consents.some((c) => c.appName === '認証テスト' && c.scope === 'card:auth'), '本人認証の同意が一覧に出る');
 
 // 11. 統計と管理者の検証
 const me1 = await call('GET', '/api/auth/me', undefined, user);

@@ -1,5 +1,5 @@
 import { cardToDto, CARD_COLUMNS, isExpired, loadOwnedCard, PIN_LOCK_SECONDS, PIN_MAX_FAILURES, type CardRow } from '../lib/cards';
-import { hashPassword, parseCardQr, signAuthToken, verifyPassword } from '../lib/crypto';
+import { hashPassword, normalizeClaimCode, sha256Hex, signAuthToken, verifyPassword } from '../lib/crypto';
 import { HttpError, json } from '../lib/http';
 import { route } from '../lib/router';
 import { newId, nowSec, pbkdf2Iterations } from '../lib/util';
@@ -11,7 +11,7 @@ const AUTH_TOKEN_SECONDS = 300;
 /** ログイン中ユーザーのカード一覧（ウォレットから削除したものは除く） */
 async function listMyCards(ctx: Ctx) {
   const { results } = await ctx.env.DB.prepare(
-    `SELECT ${CARD_COLUMNS} FROM cards WHERE user_id = ? AND user_hidden = 0 ORDER BY issued_at DESC`,
+    `SELECT ${CARD_COLUMNS} FROM cards WHERE user_id = ? AND user_hidden = 0 ORDER BY issued_at DESC, rowid DESC`,
   )
     .bind(ctx.subject!.id)
     .all<CardRow>();
@@ -24,14 +24,21 @@ async function getCard(ctx: Ctx) {
   return json({ card: await cardToDto(ctx.env, row) });
 }
 
-/** QRを読み取って、自分のカードをこの端末（ウォレット）に登録する */
+/**
+ * 登録コード（メールなど外部アプリで届いたもの）で、自分のカードをこの端末（ウォレット）に登録する。
+ * コードは発行時に作られ、期限内なら何度でも使える（ウォレットから外した後の再登録にも使う）。
+ * コードを知っていても、カードの持ち主のアカウントでなければ登録できない。
+ */
 async function claimCard(ctx: Ctx) {
   const b = asObject(ctx.body);
-  const qr = str(b.qr, 'qr', 1, 2000);
-  const cardId = await parseCardQr(qr, ctx.env.QR_SIGNING_KEY);
-  if (!cardId) throw new HttpError(400, 'invalid_qr');
-  // 他人のカードは登録させない（所有者が違えば 403）
-  const row = await loadOwnedCard(ctx.env, cardId, ctx.subject!.id);
+  const code = normalizeClaimCode(str(b.code, 'code', 1, 200));
+  if (!code) throw new HttpError(400, 'invalid_claim_code');
+  const row = await ctx.env.DB.prepare(`SELECT ${CARD_COLUMNS} FROM cards WHERE claim_hash = ?`)
+    .bind(await sha256Hex(code))
+    .first<CardRow>();
+  if (!row) throw new HttpError(400, 'invalid_claim_code');
+  if (row.claim_expires_at === null || row.claim_expires_at <= nowSec()) throw new HttpError(400, 'claim_expired');
+  if (row.user_id !== ctx.subject!.id) throw new HttpError(403, 'card_not_owned');
   await ctx.env.DB.prepare('UPDATE cards SET user_hidden = 0 WHERE id = ?').bind(row.id).run();
   return json({ card: await cardToDto(ctx.env, { ...row, user_hidden: 0 }) });
 }

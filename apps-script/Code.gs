@@ -13,7 +13,8 @@
  */
 
 const ALLOWED_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
-const PATH_RE = /^\/api\/[A-Za-z0-9_\-\/]*$/;
+// /api/ は管理・利用者向け、/oauth/ は外部連携（OAuth 2.0）の公開エンドポイント
+const PATH_RE = /^\/(api|oauth)\/[A-Za-z0-9_\-\/]*$/;
 
 function doGet() {
   return json_({ ok: true, service: 'persol-proxy' });

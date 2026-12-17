@@ -109,7 +109,7 @@ API_SECRET=dev-api-secret-change-me node scripts/sign.mjs POST /api/auth/login '
 ## 7. 注意事項
 
 - `PBKDF2_ITERATIONS` は Workers の上限 100000 を超えると失敗します。
-- QRの中身は `PSQ1.…` の署名付きトークンです。既存アプリの `id` 形式 QR とは互換性がありません。
+- カード表面の QR（`PSQ2:…`）は見た目と管理者の検証用です。登録には使いません（v3）。
 - 管理画面の認証（TOTP など）と、管理API の IP 制限（Cloudflare Access 等）は次の段階で追加することを推奨します。
 - 既存 persol アプリの localStorage データは移行されません。
 
@@ -125,15 +125,16 @@ API_SECRET=dev-api-secret-change-me node scripts/sign.mjs POST /api/auth/login '
 | ユーザー | POST | `/api/auth/password` | パスワード変更（ほかの端末のログインは取り消し） |
 | カード | GET | `/api/cards` | ウォレットのカード一覧（HTMLデザイン・QR・状態を含む） |
 | カード | GET | `/api/cards/:id` | カード詳細（認証失敗回数・ロック解除時刻） |
-| カード | POST | `/api/cards/claim` | QRを読み取り、自分のカードをウォレットへ登録 |
+| カード | POST | `/api/cards/claim` | `{code}` の登録コードで、自分のカードをウォレットへ登録（v3。QRは使わない） |
 | カード | PUT | `/api/cards/:id/pin` | PINの設定（変更は現在のPIN `currentPin` が必要） |
 | カード | POST | `/api/cards/:id/auth` | 本人認証（PIN照合。3回連続失敗で15分ロック） |
 | カード | POST | `/api/cards/:id/pause` | 一時停止・再開（ユーザー操作） |
-| カード | DELETE | `/api/cards/:id` | ウォレットから削除（再登録はQRで可能） |
-| 外部連携 | GET | `/api/consents` | 許可した外部連携の一覧 |
+| カード | DELETE | `/api/cards/:id` | ウォレットから削除（登録コードがあれば再登録できる） |
+| 外部連携 | GET | `/api/consents` | 許可した外部連携の一覧（連携の種類つき） |
 | 外部連携 | DELETE | `/api/consents/:id` | 外部連携の取り消し（トークンも無効） |
 | 管理者 | POST | `/api/admin/templates` / `PUT /:id` | HTMLデザインの登録・更新（`design.html` 必須） |
 | 管理者 | POST | `/api/admin/cards/:id/unlock` | PINロックの解除 |
+| 管理者 | POST | `/api/admin/cards/:id/claim-code` | 登録コードの再発行（v3）。`{claimDays?}`（1〜90日、既定7） |
 
 - 認証の成功トークン（`PSA1.`）は短時間だけ有効です。QRトークン（`PSQ1.`）とは接頭辞で区別します。
 - カードのデザインは発行時点の内容を保存します（テンプレートを後から変えても、発行済みカードは変わりません）。
@@ -155,8 +156,8 @@ API_SECRET=... node scripts/e2e-test.mjs  # 全機能の流れを確認（ALL PA
 
 ### OAuth 2.0（外部アプリ連携）
 
-- 方式：認可コード＋PKCE（S256）。スコープは `card:read` のみ。
-- 連携アプリは管理画面（連携アプリ）で登録します。戻り先（redirect_uri）は登録値と完全一致したものだけ使えます。
+- 方式：認可コード＋PKCE（S256）。スコープは `card:read`（カード情報）と `card:auth`（本人確認。v3）。
+- 連携アプリは管理画面（連携アプリ）で登録します。許可する種類（スコープ）と戻り先（redirect_uri）は登録値と完全一致したものだけ使えます。
 - 公開エンドポイント（署名なし。`/oauth/` 配下）：
   - `POST /oauth/token`：認可コードをアクセストークンに交換（client_secret、または PKCE の code_verifier）
   - `GET /oauth/userinfo`：`Authorization: Bearer <アクセストークン>` でカード情報を取得
@@ -166,4 +167,60 @@ API_SECRET=... node scripts/e2e-test.mjs  # 全機能の流れを確認（ALL PA
 ### カードのQRとカード番号
 
 - カード番号は `PASS-` ＋ ランダムな10文字（推測されない）。
-- QRは `PSQ2:<カード番号>:<署名16桁>` の短い形式（読み取りやすさのため）。
+- カード表面のQRは `PSQ2:<カード番号>:<署名16桁>`。登録には使わず、見た目と管理者の検証（`/api/admin/cards/verify`）に使います。
+
+---
+
+## v3：登録コード（QR読み取りの廃止）と、本人認証する連携アプリ
+
+### 変更の要点
+
+- **カードの登録は「登録コード」で行う。** 管理者がカードを発行すると `CLM-XXXX-XXXX-XXXX-XXXX` 形式のコードが作られ、発行画面に一度だけ表示されます。利用者は、そのコードか登録URL（`https://<利用者画面>/register?code=…`）を外部アプリ（メールなど）で受け取り、登録します。
+- 発行直後のカードは利用者のウォレットに入りません。登録コードで登録して初めて表示されます。
+- 登録コードは期限内（既定7日。発行時に1〜90日で指定可）なら何度でも使えます。ウォレットから外したカードを戻すときも同じコードを使えます。持ち主のアカウントでなければ使えません。
+- 管理者は、コードを忘れた・期限切れの時に「登録コードを再発行」できます（古いコードはすぐ使えなくなります）。
+- **連携アプリの種類（スコープ）が2つになりました。**
+  - `card:read`：カード情報（認証番号・発行会社・有効期限・状態）を読む（従来どおり）
+  - `card:auth`：利用者が**カードのPINで本人確認**し、その結果（確認日時・カードが今も利用できるか）を渡す（新規）
+- 連携アプリは管理画面で登録するとき、許可する種類を選びます（既定は `card:read`）。
+
+### 既存DBの更新
+
+```bash
+npx wrangler d1 execute persol-db --remote --file=./migrations/0003_claim_code_auth_apps.sql
+```
+
+新規インストールは `schema.sql` を使います。
+
+### Apps Script の再デプロイ（必須）
+
+`apps-script/Code.gs` は `/oauth/` のパスも通すように変更しました（利用者画面の連携の戻り先でトークン交換に使うため）。コードを貼り替えたら「デプロイを管理」から新しいバージョンを発行してください。
+
+### 本人認証する連携アプリの流れ（OAuth 2.0 の認可コード＋PKCE）
+
+1. 連携アプリが、利用者を次のURLへ案内します（`scope=card:auth`、PKCE の `code_challenge` を付ける）。
+   `https://<利用者画面>/oauth/authorize?client_id=…&redirect_uri=…&scope=card:auth&state=…&code_challenge=…&code_challenge_method=S256`
+2. 利用者が使うカードを選び、「PINで本人確認して許可」を押します。PINが合えば、連携が完了し、戻り先へ `code` と `state` が付いて戻ります。
+3. 連携アプリがサーバーから `POST /oauth/token`（`grant_type=authorization_code`、`code`、`client_id`、`redirect_uri`、`code_verifier`）を呼び、アクセストークンを受け取ります（`scope` は `card:auth`）。
+4. `GET /oauth/userinfo`（`Authorization: Bearer <アクセストークン>`）で結果を受け取ります。
+
+```json
+{
+  "sub": "…（アプリごとの識別子）",
+  "scope": "card:auth",
+  "auth": { "verified": true, "method": "pin", "verifiedAt": 1765843200 },
+  "card": { "title": "アクセス許可証", "company": "…", "status": "active", "expired": false }
+}
+```
+
+- PINは、利用者の画面で入力されます。連携アプリには PIN もカード番号も渡りません。
+- 本人確認は、同意のたびに行われます（認証トークン `PSA1.` は5分有効で、一度しか使えません）。
+- `verified` は、確認後にカードが停止・失効・期限切れ・一時停止・ウォレットから削除されると `false` になります。連携アプリは認証のたびに `userinfo` を見てください。
+- 利用者は「設定 → 外部連携」からいつでも取り消せます（取り消すと、そのアプリのトークンも無効になります）。
+
+### テスト
+
+```bash
+npx wrangler dev --local --port 8787      # 別ターミナル
+API_SECRET=... node scripts/e2e-test.mjs  # ALL PASSED で成功
+```

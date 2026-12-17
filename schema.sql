@@ -48,8 +48,11 @@ CREATE TABLE IF NOT EXISTS cards (
   failed_attempts INTEGER NOT NULL DEFAULT 0, -- 連続失敗回数
   locked_until INTEGER,                       -- ロック解除時刻（秒）
   user_paused INTEGER NOT NULL DEFAULT 0,     -- ユーザー自身による一時停止
-  user_hidden INTEGER NOT NULL DEFAULT 0      -- ユーザーのウォレットから削除（再登録で戻る）
+  user_hidden INTEGER NOT NULL DEFAULT 0,     -- ユーザーのウォレットに無い（未登録・削除済み）
+  claim_hash TEXT,                            -- 登録コードのハッシュ（登録は利用者が登録コードで行う）
+  claim_expires_at INTEGER                    -- 登録コードの有効期限（秒）
 );
+CREATE INDEX IF NOT EXISTS idx_cards_claim ON cards(claim_hash);
 CREATE INDEX IF NOT EXISTS idx_cards_user ON cards(user_id);
 
 -- 本人認証の履歴（統計・監査用）
@@ -87,6 +90,7 @@ CREATE TABLE IF NOT EXISTS oauth_clients (
   name TEXT NOT NULL,
   developer TEXT,
   redirect_uris TEXT NOT NULL,      -- JSON 配列（完全一致で照合）
+  allowed_scopes TEXT NOT NULL DEFAULT 'card:read', -- 許可する連携の種類（空白区切り）
   created_at INTEGER NOT NULL,
   revoked INTEGER NOT NULL DEFAULT 0
 );
@@ -99,7 +103,8 @@ CREATE TABLE IF NOT EXISTS consents (
   card_id TEXT NOT NULL REFERENCES cards(id),
   scope TEXT NOT NULL,
   created_at INTEGER NOT NULL,
-  revoked_at INTEGER
+  revoked_at INTEGER,
+  verified_at INTEGER                -- 本人確認（card:auth）の日時
 );
 CREATE INDEX IF NOT EXISTS idx_consents_user ON consents(user_id);
 

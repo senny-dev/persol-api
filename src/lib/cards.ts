@@ -5,7 +5,7 @@ import type { Env } from '../types';
 
 export const CARD_COLUMNS =
   'id, user_id, template_id, design_snapshot, status, issued_at, expires_at, ' +
-  'pin_hash, failed_attempts, locked_until, user_paused, user_hidden';
+  'pin_hash, failed_attempts, locked_until, user_paused, user_hidden, claim_expires_at';
 
 export const PIN_MAX_FAILURES = 3;
 export const PIN_LOCK_SECONDS = 900;
@@ -23,6 +23,7 @@ export interface CardRow {
   locked_until: number | null;
   user_paused: number;
   user_hidden: number;
+  claim_expires_at: number | null;
 }
 
 export function isExpired(row: CardRow, now = nowSec()): boolean {

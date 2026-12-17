@@ -112,6 +112,23 @@ export function generateAuthKey(): string {
   return `PSK-${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}-${chars.slice(12, 16)}`;
 }
 
+/** カードの登録コード: CLM-XXXX-XXXX-XXXX-XXXX（メールなどで利用者に届ける。保存はハッシュ） */
+const CLAIM_PREFIX = 'CLM';
+export function generateClaimCode(): string {
+  const chars = randomChars(16);
+  return `${CLAIM_PREFIX}-${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}-${chars.slice(12, 16)}`;
+}
+
+/**
+ * 入力された登録コードを正規化する（大文字・ハイフン・空白の揺れを吸収）。
+ * 形式が合わなければ null。接頭辞「CLM」は付いていても、いなくても受け付ける。
+ */
+export function normalizeClaimCode(input: string): string | null {
+  const s = input.toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const body = s.length === 19 && s.startsWith(CLAIM_PREFIX) ? s.slice(3) : s;
+  return body.length === 16 ? body : null;
+}
+
 /** 入力揺れ（小文字・ハイフンの有無・空白）を吸収してからハッシュする */
 export function normalizeAuthKey(input: string): string {
   return input.toUpperCase().replace(/[^A-Z0-9]/g, '');
