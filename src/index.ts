@@ -6,10 +6,11 @@ import { adminRoutes } from './routes/admin';
 import { authRoutes } from './routes/auth';
 import { cardRoutes } from './routes/cards';
 import { consentRoutes } from './routes/consents';
+import { messageRoutes } from './routes/messages';
 import { oauthRoutes } from './routes/oauth';
 import type { Env, Route } from './types';
 
-const routes: Route[] = [...authRoutes, ...cardRoutes, ...consentRoutes, ...oauthRoutes, ...adminRoutes];
+const routes: Route[] = [...authRoutes, ...cardRoutes, ...consentRoutes, ...messageRoutes, ...oauthRoutes, ...adminRoutes];
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {

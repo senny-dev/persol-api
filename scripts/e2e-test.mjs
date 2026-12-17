@@ -232,6 +232,93 @@ ok(ainfo3.body.auth?.verified === true, 'カードを有効に戻すと認証結
 const cons2 = await call('GET', '/api/consents', undefined, user);
 ok(cons2.body.consents.some((c) => c.appName === '認証テスト' && c.scope === 'card:auth'), '本人認証の同意が一覧に出る');
 
+// 10c. カード宛てのメッセージ（card:message）と認証許可証（card:pass）
+const mcli = await call('POST', '/api/admin/oauth-clients', { name: '通知テスト', developer: 'dev', redirectUris: ['https://msg.example.com/cb'], confidential: false, scopes: ['card:message', 'card:pass'] }, admin);
+ok(mcli.status === 201 && mcli.body.scopes.length === 2, 'メッセージ・認証許可証の連携アプリを登録できる');
+const mId = mcli.body.clientId;
+const mRedirect = 'https://msg.example.com/cb';
+const v3 = randomBytes(32).toString('base64url');
+const c3 = createHash('sha256').update(v3).digest('base64url');
+
+const mAuth = await call('POST', '/api/oauth/authorize', { clientId: mId, redirectUri: mRedirect, scope: 'card:message', state: 'm1', codeChallenge: c3, codeChallengeMethod: 'S256', cardId, approve: true }, user);
+ok(mAuth.status === 200, 'メッセージの連携はPINなしで同意できる');
+const mTok = await call('POST', '/oauth/token', { grant_type: 'authorization_code', code: new URL(mAuth.body.redirect).searchParams.get('code'), client_id: mId, redirect_uri: mRedirect, code_verifier: v3 });
+ok(mTok.status === 200 && mTok.body.scope === 'card:message', 'メッセージ用のトークンを受け取れる');
+const mBearer = mTok.body.access_token;
+
+const misCard = await call('POST', '/oauth/messages', { cardId: 'PASS-AAAAAAAAAA', kind: 'text', title: 'こんにちは' }, mBearer);
+ok(misCard.status === 403 && misCard.body.error === 'card_mismatch', '同意していないカード番号には送れない');
+const noMsgTok = await call('POST', '/oauth/messages', { cardId, kind: 'text', title: 'x' });
+ok(noMsgTok.status === 401, 'トークンなしでは送れない');
+const badKind = await call('POST', '/oauth/messages', { cardId, kind: 'video', title: 'x' }, mBearer);
+ok(badKind.status === 400, '不明な種類のメッセージは拒否される');
+const shortCode = await call('POST', '/oauth/messages', { cardId, kind: 'auth_code', title: '認証', code: '1' }, mBearer);
+ok(shortCode.status === 400 && shortCode.body.error === 'invalid_code', '短すぎる認証コードは拒否される');
+const longTtl = await call('POST', '/oauth/messages', { cardId, kind: 'auth_code', title: '認証', code: '493817', expiresIn: 9999 }, mBearer);
+ok(longTtl.status === 400 && longTtl.body.error === 'invalid_expires_in', '有効期限が長すぎる認証コードは拒否される');
+
+const sent = await call('POST', '/oauth/messages', { cardId, kind: 'auth_code', title: 'ログイン認証', body: 'このコードをアプリに入力してください', code: '493817', expiresIn: 300 }, mBearer);
+ok(sent.status === 201 && sent.body.id && sent.body.expiresAt, '外部アプリからカード宛てに認証コードのメッセージを送れる');
+const sentText = await call('POST', '/oauth/messages', { cardId, kind: 'text', title: 'お知らせ', body: '本文です' }, mBearer);
+ok(sentText.status === 201, '本文だけのメッセージも送れる');
+const wrongScope = await call('POST', '/oauth/pass/verify', { code: '000000' }, mBearer);
+ok(wrongScope.status === 403 && wrongScope.body.error === 'insufficient_scope', 'メッセージ用のトークンでは認証コードを確認できない');
+
+const inbox = await call('GET', '/api/messages', undefined, user);
+const got = inbox.body.messages?.find((m) => m.id === sent.body.id);
+ok(inbox.status === 200 && got && got.code === '493817' && got.expired === false && got.appName === '通知テスト', '受信箱で認証コードのメッセージが見える');
+const gotText = inbox.body.messages?.find((m) => m.id === sentText.body.id);
+ok(!!gotText && gotText.code === null, '本文だけのメッセージには認証コードが付かない');
+const readRes = await call('POST', `/api/messages/${sent.body.id}/read`, undefined, user);
+ok(readRes.status === 200, 'メッセージを既読にできる');
+const inbox2 = await call('GET', '/api/messages', undefined, user);
+ok(inbox2.body.messages.find((m) => m.id === sent.body.id).readAt !== null, '既読の時刻が記録される');
+const readOther = await call('POST', `/api/messages/${sent.body.id}/read`, undefined, admin);
+ok(readOther.status === 401, '管理者の画面からは利用者のメッセージを既読にできない');
+
+// 同じアプリからの送信は、10分で20件まで
+let sentCount = 2;
+while (sentCount < 20) {
+  const r = await call('POST', '/oauth/messages', { cardId, kind: 'text', title: `連続${sentCount}` }, mBearer);
+  if (r.status !== 201) break;
+  sentCount++;
+}
+const over = await call('POST', '/oauth/messages', { cardId, kind: 'text', title: '上限超え' }, mBearer);
+ok(sentCount === 20 && over.status === 429 && over.body.error === 'rate_limited', '同じアプリからは10分で20件までしか送れない');
+
+// 認証許可証：PIN で同意 → カードの認証コード（6桁）を外部アプリが確認する
+const v4 = randomBytes(32).toString('base64url');
+const c4 = createHash('sha256').update(v4).digest('base64url');
+const pinForPass = await call('POST', `/api/cards/${cardId}/auth`, { pin: '1234' }, user);
+const pAuthz = await call('POST', '/api/oauth/authorize', { clientId: mId, redirectUri: mRedirect, scope: 'card:pass', state: 'p1', codeChallenge: c4, codeChallengeMethod: 'S256', cardId, approve: true, authToken: pinForPass.body.token }, user);
+ok(pAuthz.status === 200, 'PINで本人確認してから認証許可証の連携を許可できる');
+const pTok = await call('POST', '/oauth/token', { grant_type: 'authorization_code', code: new URL(pAuthz.body.redirect).searchParams.get('code'), client_id: mId, redirect_uri: mRedirect, code_verifier: v4 });
+ok(pTok.status === 200 && pTok.body.scope === 'card:pass', '認証許可証用のトークンを受け取れる');
+const pBearer = pTok.body.access_token;
+
+const pc = await call('GET', `/api/cards/${cardId}/pass-code`, undefined, user);
+ok(pc.status === 200 && /^\d{6}$/.test(pc.body.code) && pc.body.periodSeconds === 30, '利用者はカードの認証コード（6桁・30秒ごと）を見られる');
+const pv = await call('POST', '/oauth/pass/verify', { code: pc.body.code }, pBearer);
+ok(pv.status === 200 && pv.body.verified === true, '外部アプリが認証コードでカードを確認できる');
+const wrongCode = String((Number(pc.body.code) + 500000) % 1000000).padStart(6, '0');
+const pvWrong = await call('POST', '/oauth/pass/verify', { code: wrongCode }, pBearer);
+ok(pvWrong.status === 200 && pvWrong.body.verified === false, '違うコードでは確認できない');
+const pvMis = await call('POST', '/oauth/pass/verify', { code: pc.body.code, cardId: 'PASS-AAAAAAAAAA' }, pBearer);
+ok(pvMis.status === 403 && pvMis.body.error === 'card_mismatch', '別のカード番号を指定すると拒否される');
+await call('POST', `/api/admin/cards/${cardId}/status`, { status: 'suspended' }, admin);
+const pvSusp = await call('POST', '/oauth/pass/verify', { code: pc.body.code }, pBearer);
+ok(pvSusp.status === 200 && pvSusp.body.verified === false, '停止されたカードは正しいコードでも確認できない');
+const pcSusp = await call('GET', `/api/cards/${cardId}/pass-code`, undefined, user);
+ok(pcSusp.status === 409 && pcSusp.body.error === 'card_not_usable', '停止中のカードは認証コードを表示しない');
+await call('POST', `/api/admin/cards/${cardId}/status`, { status: 'active' }, admin);
+const pvBack = await call('POST', '/oauth/pass/verify', { code: pc.body.code }, pBearer);
+ok(pvBack.body.verified === true, 'カードを有効に戻すと確認できる');
+
+// 誤りが続くと、一時的に確認を止める（トークンごと・5分で10回まで）
+for (let i = 0; i < 9; i++) await call('POST', '/oauth/pass/verify', { code: wrongCode }, pBearer);
+const pvLimited = await call('POST', '/oauth/pass/verify', { code: pc.body.code }, pBearer);
+ok(pvLimited.status === 429 && pvLimited.body.error === 'rate_limited', '認証コードの誤りが続くと、一時的に確認を止める');
+
 // 11. 統計と管理者の検証
 const me1 = await call('GET', '/api/auth/me', undefined, user);
 ok(me1.body.user.authSuccessCount >= 1 && me1.body.user.cardCount >= 1, '統計（カード数・認証成功回数）が返る');

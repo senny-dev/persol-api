@@ -184,3 +184,46 @@ export async function s256(verifier: string): Promise<string> {
 /** 本人認証の成功トークン: PSA1.<payload>.<sig>（短時間だけ有効） */
 export const signAuthToken = (payload: Record<string, unknown>, key: string) => signPrefixed('PSA1', payload, key);
 export const verifyAuthToken = (token: string, key: string) => verifyPrefixed('PSA1', token, key);
+
+// ---- カードの認証コード（認証許可証）：時間で変わる6桁コード（DBには保存しない）----
+
+export const PASS_PERIOD_SECONDS = 30;
+const PASS_DIGITS = 6;
+
+async function hmacRaw(key: Uint8Array, data: Uint8Array): Promise<Uint8Array> {
+  const k = await crypto.subtle.importKey('raw', key as BufferSource, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  return new Uint8Array(await crypto.subtle.sign('HMAC', k, data as BufferSource));
+}
+
+/** カードごとの鍵：秘密鍵とカード番号から導く（カード番号を変えると別の鍵になる） */
+export async function passKeyBytes(cardId: string, signingKey: string): Promise<Uint8Array> {
+  return hmacRaw(enc.encode(signingKey), enc.encode(`pass-key:${cardId}`));
+}
+
+async function totpAt(key: Uint8Array, step: number): Promise<string> {
+  const msg = new Uint8Array(8);
+  const view = new DataView(msg.buffer);
+  view.setUint32(0, Math.floor(step / 0x100000000));
+  view.setUint32(4, step >>> 0);
+  const h = await hmacRaw(key, msg);
+  const o = h[h.length - 1] & 0x0f;
+  const bin = ((h[o] & 0x7f) << 24) | (h[o + 1] << 16) | (h[o + 2] << 8) | h[o + 3];
+  return String(bin % 10 ** PASS_DIGITS).padStart(PASS_DIGITS, '0');
+}
+
+/** いまの認証コードと、次に変わる時刻 */
+export async function passCodeAt(key: Uint8Array, now: number): Promise<{ code: string; expiresAt: number }> {
+  const step = Math.floor(now / PASS_PERIOD_SECONDS);
+  return { code: await totpAt(key, step), expiresAt: (step + 1) * PASS_PERIOD_SECONDS };
+}
+
+/** 認証コードの確認。前後1区間（約90秒）までの誤差を許す */
+export async function verifyPassCode(key: Uint8Array, code: string, now: number): Promise<boolean> {
+  if (!/^\d{6}$/.test(code)) return false;
+  const step = Math.floor(now / PASS_PERIOD_SECONDS);
+  let ok = false;
+  for (const s of [step - 1, step, step + 1]) {
+    if (timingSafeEqual(await totpAt(key, s), code)) ok = true;
+  }
+  return ok;
+}

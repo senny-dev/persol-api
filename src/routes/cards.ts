@@ -1,5 +1,5 @@
 import { cardToDto, CARD_COLUMNS, isExpired, loadOwnedCard, PIN_LOCK_SECONDS, PIN_MAX_FAILURES, type CardRow } from '../lib/cards';
-import { hashPassword, normalizeClaimCode, sha256Hex, signAuthToken, verifyPassword } from '../lib/crypto';
+import { hashPassword, normalizeClaimCode, passCodeAt, passKeyBytes, PASS_PERIOD_SECONDS, randomToken, sha256Hex, signAuthToken, verifyPassword } from '../lib/crypto';
 import { HttpError, json } from '../lib/http';
 import { route } from '../lib/router';
 import { newId, nowSec, pbkdf2Iterations } from '../lib/util';
@@ -86,7 +86,8 @@ async function verifyPinAuth(ctx: Ctx) {
       ).bind(newId(), userId, row.id, 'success', now),
     ]);
     const expiresAt = now + AUTH_TOKEN_SECONDS;
-    const token = await signAuthToken({ cid: row.id, uid: userId, iat: now, exp: expiresAt }, env.QR_SIGNING_KEY);
+    // jti：同じ秒に認証しても別のトークンになるよう、ランダムな ID を入れる（再利用の検出に使う）
+    const token = await signAuthToken({ cid: row.id, uid: userId, iat: now, exp: expiresAt, jti: randomToken(12) }, env.QR_SIGNING_KEY);
     return json({ verified: true, verifiedAt: now, expiresAt, token });
   }
 
@@ -129,6 +130,19 @@ async function hideCard(ctx: Ctx) {
   return json({ ok: true });
 }
 
+/** カードの認証コード（認証許可証用の6桁。30秒ごとに変わる）。利用できるカードだけ */
+async function passCode(ctx: Ctx) {
+  const row = await loadOwnedCard(ctx.env, ctx.params.id, ctx.subject!.id);
+  const now = nowSec();
+  if (row.user_hidden === 1) throw new HttpError(409, 'card_not_in_wallet');
+  if (row.status !== 'active' || isExpired(row, now)) throw new HttpError(409, 'card_not_usable');
+  if (row.pin_hash === null) throw new HttpError(409, 'pin_not_set');
+  if (row.user_paused === 1) throw new HttpError(409, 'card_paused');
+  const key = await passKeyBytes(row.id, ctx.env.QR_SIGNING_KEY);
+  const { code, expiresAt } = await passCodeAt(key, now);
+  return json({ code, expiresAt, periodSeconds: PASS_PERIOD_SECONDS });
+}
+
 export const cardRoutes: Route[] = [
   route('GET', '/api/cards', 'user', listMyCards),
   route('POST', '/api/cards/claim', 'user', claimCard),
@@ -137,4 +151,5 @@ export const cardRoutes: Route[] = [
   route('PUT', '/api/cards/:id/pin', 'user', setPin),
   route('POST', '/api/cards/:id/auth', 'user', verifyPinAuth),
   route('POST', '/api/cards/:id/pause', 'user', setPaused),
+  route('GET', '/api/cards/:id/pass-code', 'user', passCode),
 ];

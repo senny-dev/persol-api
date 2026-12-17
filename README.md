@@ -224,3 +224,75 @@ npx wrangler d1 execute persol-db --remote --file=./migrations/0003_claim_code_a
 npx wrangler dev --local --port 8787      # 別ターミナル
 API_SECRET=... node scripts/e2e-test.mjs  # ALL PASSED で成功
 ```
+
+---
+
+## v4：カード宛てのメッセージ・認証許可証（認証コード）
+
+### 連携の種類（スコープ）
+
+| 種類 | 何ができるか | 同意の時に PIN |
+|---|---|---|
+| `card:read` | カード情報を読む | 不要 |
+| `card:auth` | 本人確認の結果（確認日時）を受け取る | 必要 |
+| `card:pass` | カードの認証コード（6桁）を確認する（認証許可証） | 必要 |
+| `card:message` | カード宛てにメッセージ（認証コードなど）を送る | 不要 |
+
+### メッセージを送る（card:message）
+
+同意したカード番号に対してだけ送れます（別のカード番号は `card_mismatch`）。
+
+```http
+POST /oauth/messages
+Authorization: Bearer <アクセストークン>
+Content-Type: application/json
+
+{
+  "cardId": "PASS-XXXXXXXXXX",
+  "kind": "auth_code",
+  "title": "ログイン認証",
+  "body": "このコードをアプリに入力してください",
+  "code": "493817",
+  "expiresIn": 300
+}
+```
+
+- `kind` は `text`（本文だけ）か `auth_code`（認証コード付き）。`code` は英数字4〜10文字、`expiresIn` は60〜900秒（既定300）。
+- 応答は `201 {id, createdAt, expiresAt}`。利用者の「認証」画面の受信メッセージに届きます。
+- 同じアプリ・同じカードへは10分で20件まで（超えると `429 rate_limited`）。
+
+### 認証許可証として確認する（card:pass）
+
+利用者のカードには、30秒ごとに変わる6桁の認証コードが表示されます（カード情報の画面）。外部アプリは、利用者にそのコードを入力してもらい、次の API で確認します。
+
+```http
+POST /oauth/pass/verify
+Authorization: Bearer <アクセストークン>
+Content-Type: application/json
+
+{ "code": "493817" }
+```
+
+```json
+{ "verified": true }
+```
+
+- `verified` は、コードが正しく、かつカードが今も利用できる（有効・期限内・一時停止でない・PIN設定済み・ウォレットにある）時だけ `true`。
+- 前後約90秒の誤差を許します。
+- 誤ったコードが、トークンごとに5分で10回を超えると `429 rate_limited`。
+- 認証コードは、カードの持ち主が同意したアプリだけが確認できます（トークンが同意に紐づくため）。
+
+### 利用者側（参考・Apps Script 経由）
+
+| メソッド | パス | 内容 |
+|---|---|---|
+| GET | `/api/messages` | 受信箱（新しい順・最大100件。認証コードは期限内だけ） |
+| POST | `/api/messages/:id/read` | 既読にする |
+| GET | `/api/cards/:id/pass-code` | カードの認証コード（6桁・次に変わる時刻） |
+
+### 注意
+
+- 認証コードは保存していません。カードごとの鍵（秘密鍵とカード番号から導出）で、その時刻のコードを計算します。秘密鍵（`QR_SIGNING_KEY`）を変えると、すべての認証コードが変わります。
+- 既存の連携アプリは、そのまま従来どおり使えます。新しい種類（例：`card:pass`）を使うアプリは、管理画面で新しく登録してください（登録後に許可する種類は変更できません）。
+- 0004 マイグレーションの適用が必要です：`npx wrangler d1 execute persol-db --remote --file=./migrations/0004_messages_and_pass.sql`
+- 認証コードの計算は、外部アプリの認証アプリ（TOTP 標準）とは互換性がありません（HMAC-SHA256・30秒・6桁の独自方式）。
